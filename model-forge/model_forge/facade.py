@@ -1559,7 +1559,7 @@ def make_handler(service: FacadeService):
     return FacadeHandler
 
 
-def build_server(config: FacadeConfig | None = None, host: str = "0.0.0.0",
+def build_server(config: FacadeConfig | None = None, host: str = "127.0.0.1",
                  port: int = 8080, **seams) -> ThreadingHTTPServer:
     """Construct (but do not start) a threading HTTP server for a facade."""
     service = FacadeService(config, **seams)

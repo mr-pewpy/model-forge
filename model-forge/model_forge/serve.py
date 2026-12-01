@@ -257,7 +257,7 @@ def build_stack(config: FacadeConfig | None = None, *,
 # config: env + optional JSON file (file overrides env; explicit wins)
 # ---------------------------------------------------------------------------
 
-_DEFAULT_HOST = "0.0.0.0"       # consumers may be LAN-wide
+_DEFAULT_HOST = "127.0.0.1"     # loopback default; set FACADE_HOST=0.0.0.0 for LAN
 _DEFAULT_PORT = 8080
 _DEFAULT_LLM_BASE_URL = "http://127.0.0.1:8000/v1"
 _DEFAULT_COMFYUI_BASE_URL = "http://127.0.0.1:18188"

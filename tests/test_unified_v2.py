@@ -20,6 +20,7 @@ import types
 from pathlib import Path
 
 from model_forge import media_providers, pull, tools
+from model_forge.engines.comfyui import ComfyWorkflowRunner
 from model_forge.registry import ModelEntry
 from model_forge.targets import ComputeTarget
 
@@ -76,41 +77,160 @@ def test_resolve_comfy_lane_maps_catalog_and_edit_i2v():
         "ltx-2.5", kind="video", has_image_input=True) == "h3-i2v"
 
 
-def test_run_comfyui_media_reads_output_and_guards_view_origin(tmp_path):
-    img_file = tmp_path / "out.png"
-    img_file.write_bytes(b"\x89PNG\r\n\x1a\nFAKE")
+def test_run_comfyui_media_real_runner_image_video_and_error(tmp_path):
+    """Exercise the REAL ComfyWorkflowRunner class with an injected http= seam
+    (no fake runner hiding the keyword-only signature or return shape)."""
+    calls: list[tuple[str, str, object]] = []
+    fetched_urls: list[str] = []
 
-    class FakeRunner:
-        workflows = {"qwen-image-2.1": types.SimpleNamespace(output_kind="image")}
+    def make_http(history_entry):
+        def fake_http(method, url, body=None, *, files=None, raw=False, timeout=10.0):
+            calls.append((method, url, body))
+            if url.endswith("/free"):
+                return {}
+            if url.endswith("/prompt"):
+                return {"prompt_id": "pid-real-1"}
+            if url.endswith("/history/pid-real-1"):
+                return {"pid-real-1": history_entry}
+            raise AssertionError(f"unexpected http call: {method} {url}")
+        return fake_http
 
-        def __init__(self, root):
-            self.root = root
-
-        def run(self, lane, params):
-            return {"outputs": [{"filename": "out.png", "path": str(img_file)}]}
-
-    res = media_providers.run_comfyui_media(
-        "http://127.0.0.1:8188", "a sunset", kind="image",
-        model="qwen-image-2.1", runner_factory=FakeRunner,
+    # 1. Remote ComfyUI image run: fetches bytes from same-origin /view URL
+    img_history = {
+        "outputs": {
+            "9": {
+                "images": [{
+                    "filename": "qwen_00001.png",
+                    "subfolder": "gen",
+                    "type": "output",
+                }],
+            },
+        },
+    }
+    res_img = media_providers.run_comfyui_media(
+        "http://127.0.0.1:8188", "a crimson lighthouse", kind="image",
+        model="qwen-image-2.1",
+        runner_factory=lambda root: ComfyWorkflowRunner(
+            root, http=make_http(img_history), sleep=lambda _: None,
+            output_dir=str(tmp_path / "remote_output"),
+        ),
+        get_bytes=lambda u: (fetched_urls.append(u), b"\x89PNG\r\n\x1a\nREAL")[1],
     )
-    assert res["ok"] is True
-    assert res["protocol"] == "comfyui"
-    assert res["bytes"].startswith(b"\x89PNG")
+    assert res_img["ok"] is True, res_img
+    assert res_img["protocol"] == "comfyui"
+    assert res_img["model"] == "qwen-image-2.1"
+    assert res_img["ext"] == "png"
+    assert res_img["mime"] == "image/png"
+    assert res_img["bytes"].startswith(b"\x89PNG")
+    assert fetched_urls == [
+        "http://127.0.0.1:8188/view?filename=qwen_00001.png&subfolder=gen&type=output"
+    ]
+    assert any(m == "POST" and u == "http://127.0.0.1:8188/prompt" for m, u, _ in calls)
 
-    # Remote /view fetch works only on configured ComfyUI origin
-    class RemoteRunner:
+    # 2. Local ComfyUI output_dir read (no /view fetch needed when local file exists)
+    local_out = tmp_path / "comfy_out"
+    local_out.mkdir()
+    (local_out / "local.png").write_bytes(b"\x89PNG\r\n\x1a\nLOCAL")
+    local_history = {
+        "outputs": {"9": {"images": [{"filename": "local.png", "subfolder": "", "type": "output"}]}},
+    }
+    res_local = media_providers.run_comfyui_media(
+        "http://127.0.0.1:8188", "a sunset", kind="image",
+        model="qwen-image-2.1",
+        runner_factory=lambda root: ComfyWorkflowRunner(
+            root, http=make_http(local_history), sleep=lambda _: None,
+            output_dir=str(local_out),
+        ),
+        get_bytes=lambda u: (_ for _ in ()).throw(AssertionError("should read local file")),
+    )
+    assert res_local["ok"] is True
+    assert res_local["bytes"] == b"\x89PNG\r\n\x1a\nLOCAL"
+
+    # 3. Real ComfyWorkflowRunner video lane (h3-t2v) with duration
+    vid_calls: list[tuple[str, str, object]] = []
+
+    def vid_http(method, url, body=None, *, files=None, raw=False, timeout=10.0):
+        vid_calls.append((method, url, body))
+        if url.endswith("/free"):
+            return {}
+        if url.endswith("/prompt"):
+            return {"prompt_id": "pid-vid-1"}
+        if url.endswith("/history/pid-vid-1"):
+            return {
+                "pid-vid-1": {
+                    "outputs": {
+                        "12": {
+                            "videos": [{
+                                "filename": "clip.mp4",
+                                "subfolder": "",
+                                "type": "output",
+                            }],
+                        },
+                    },
+                },
+            }
+        raise AssertionError(f"unexpected http call: {method} {url}")
+
+    res_vid = media_providers.run_comfyui_media(
+        "http://127.0.0.1:8188", "ocean waves", kind="video",
+        model="ltx-2.5", duration=4,
+        runner_factory=lambda root: ComfyWorkflowRunner(
+            root, http=vid_http, sleep=lambda _: None,
+            output_dir=str(tmp_path / "remote_vid_out"),
+        ),
+        get_bytes=lambda u: b"\x00\x00\x00\x18ftypmp42VIDEO",
+    )
+    assert res_vid["ok"] is True, res_vid
+    assert res_vid["model"] == "h3-t2v"
+    assert res_vid["ext"] == "mp4"
+    assert res_vid["mime"] == "video/mp4"
+    assert res_vid["bytes"].endswith(b"VIDEO")
+    prompt_body = next(b for m, u, b in vid_calls if u.endswith("/prompt"))
+    assert prompt_body["prompt"]["111"]["inputs"]["value"] == 4.0
+
+    # 4. Real ComfyWorkflowRunner execution error surfaces honest reason
+    err_history = {
+        "status": {
+            "status_str": "error",
+            "messages": [["execution_error", {"exception_message": "OOM on GPU"}]],
+        },
+        "outputs": {},
+    }
+    res_err = media_providers.run_comfyui_media(
+        "http://127.0.0.1:8188", "a sunset", kind="image",
+        model="qwen-image-2.1",
+        runner_factory=lambda root: ComfyWorkflowRunner(
+            root, http=make_http(err_history), sleep=lambda _: None,
+            output_dir=str(tmp_path / "remote_err_out"),
+        ),
+    )
+    assert res_err["ok"] is False
+    assert "execution error" in res_err["error"].lower()
+
+    # 5. Same-origin guard refuses /view URLs outside the configured ComfyUI root
+    class EvilUrlRunner:
         workflows = {"qwen-image-2.1": types.SimpleNamespace(output_kind="image")}
 
         def __init__(self, root):
             self.root = root
 
-        def run(self, lane, params):
-            return {"outputs": [{"filename": "out.png",
-                                 "view_url": "http://evil.example.com/view?f=out.png"}]}
+        def run(self, workflow_id, params, *, assets_dir, job_id, timeout_s=None):
+            return {
+                "ok": True,
+                "output_kind": "image",
+                "files": [],
+                "urls": ["http://evil.example.com/view?filename=out.png"],
+                "meta": {
+                    "outputs": [{
+                        "filename": "out.png",
+                        "url": "http://evil.example.com/view?filename=out.png",
+                    }],
+                },
+            }
 
     blocked = media_providers.run_comfyui_media(
         "http://127.0.0.1:8188", "a sunset", kind="image",
-        model="qwen-image-2.1", runner_factory=RemoteRunner,
+        model="qwen-image-2.1", runner_factory=EvilUrlRunner,
         get_bytes=lambda u: b"SHOULD_NOT_FETCH",
     )
     assert blocked["ok"] is False
@@ -156,6 +276,12 @@ def test_engine_start_plan_approval_spawn_and_provenance_stop(tmp_path, monkeypa
     assert core["ok"] is False
     assert core["action"] == "use_core_local_models"
 
+    # exo -> LAN cluster node, refused from loopback-only engine_start
+    exo_plan = tools.engine_start_plan("exo", which_fn=lambda b: "/usr/bin/exo")
+    assert exo_plan["ok"] is False
+    assert exo_plan["action"] == "manual_launch_required"
+    assert "LAN cluster" in exo_plan["detail"]
+
     # vLLM requires safe model_id (rejects flag injection)
     bad_vllm = tools.engine_start_plan("vllm", model_id="--evil",
                                        which_fn=lambda b: "/usr/bin/vllm")
@@ -168,8 +294,12 @@ def test_engine_start_plan_approval_spawn_and_provenance_stop(tmp_path, monkeypa
     assert plan["argv"] == ["ollama", "serve"]
     assert plan["env_extra"]["OLLAMA_HOST"] == "127.0.0.1:11434"
 
-    # Policy hook escalates execute=True with exact command + loopback host
+    # Policy hook escalates execute=True for loopback engines, never for exo
     monkeypatch.setattr(shutil, "which", lambda b: f"/usr/bin/{b}")
+    assert tools.policy_hook(
+        "model_forge_install",
+        {"action": "engine_start", "engine": "exo", "execute": True},
+    ) is None
     hook = tools.policy_hook(
         "model_forge_install",
         {"action": "engine_start", "engine": "ollama", "execute": True},
@@ -184,7 +314,7 @@ def test_engine_start_plan_approval_spawn_and_provenance_stop(tmp_path, monkeypa
     spawned = []
 
     class FakeProc:
-        pid = os.getpid()  # alive PID so provenance check passes
+        pid = os.getpid()  # alive PID for provenance tests
 
     def fake_popen(argv, **kw):
         spawned.append((argv, kw))
@@ -198,11 +328,46 @@ def test_engine_start_plan_approval_spawn_and_provenance_stop(tmp_path, monkeypa
     assert "SUPER_SECRET_KEY" not in spawned[0][1]["env"]
     assert spawned[0][1]["env"]["OLLAMA_HOST"] == "127.0.0.1:11434"
 
-    # Stop kills ONLY Model Forge-managed PID and refuses unmanaged engines
+    # PID reuse guard: if PID now runs a different command, refuse SIGTERM
     killed = []
-    stopped = tools.stop_local_engine("ollama", kill_fn=lambda pid, sig: killed.append((pid, sig)))
+    reused = tools.stop_local_engine(
+        "ollama",
+        kill_fn=lambda pid, sig: killed.append((pid, sig)),
+        cmdline_fn=lambda pid: ["/usr/bin/python3", "unrelated_service.py"],
+    )
+    assert reused["ok"] is False
+    assert reused["action"] == "pid_reused"
+    assert killed == []
+
+    # Re-record and stop when PID still runs the recorded ollama command
+    started2 = tools.start_local_engine("ollama", which_fn=lambda b: "/usr/bin/ollama",
+                                        popen_fn=fake_popen)
+    assert started2["ok"] is True
+    stopped = tools.stop_local_engine(
+        "ollama",
+        kill_fn=lambda pid, sig: killed.append((pid, sig)),
+        cmdline_fn=lambda pid: ["/usr/local/bin/ollama", "serve"],
+    )
     assert stopped["ok"] is True
     assert killed and killed[0][0] == os.getpid()
+
+    # Interpreter-launched vLLM console script matches recorded argv too
+    vllm_started = tools.start_local_engine(
+        "vllm", model_id="Qwen/Qwen2.5-7B-Instruct",
+        which_fn=lambda b: "/opt/venv/bin/vllm", popen_fn=fake_popen,
+    )
+    assert vllm_started["ok"] is True
+    vllm_killed = []
+    vllm_stopped = tools.stop_local_engine(
+        "vllm",
+        kill_fn=lambda pid, sig: vllm_killed.append((pid, sig)),
+        cmdline_fn=lambda pid: [
+            "/opt/venv/bin/python3", "/opt/venv/bin/vllm", "serve",
+            "Qwen/Qwen2.5-7B-Instruct", "--host", "127.0.0.1", "--port", "8000",
+        ],
+    )
+    assert vllm_stopped["ok"] is True
+    assert vllm_killed and vllm_killed[0][0] == os.getpid()
 
     unmanaged = tools.stop_local_engine("exo")
     assert unmanaged["ok"] is False

@@ -150,12 +150,20 @@ def test_topology_bookings_shape_is_ledger_consumable():
 # --- config resolution ------------------------------------------------------
 
 def test_resolve_settings_defaults():
+    import inspect
+    from model_forge.facade import build_server
     config, host, port = resolve_settings(env={})
-    assert host == "0.0.0.0" and port == 8080
+    assert host == "127.0.0.1" and port == 8080
+    assert inspect.signature(build_server).parameters["host"].default == "127.0.0.1"
     assert config.llm_base_url == "http://127.0.0.1:8000/v1"
     assert config.llm_served_id == CHAT_MODEL_ID
     assert config.comfy_base_url == "http://127.0.0.1:18188"
     assert config.assets_dir == "/var/lib/model-forge/assets"
+
+
+def test_resolve_settings_explicit_lan_host():
+    _, host, _ = resolve_settings(env={"FACADE_HOST": "0.0.0.0"})
+    assert host == "0.0.0.0"
 
 
 def test_resolve_settings_reads_env():

@@ -472,14 +472,16 @@ alternative, and what would unblock each item — is in
   installer (`model_forge_install` with `action=engine_install`,
   `execute=true`; the prompt shows the exact command, and denial or
   timeout runs nothing), launching an installed local engine
-  (`model_forge_install` with `action=engine_start`, `execute=true` — loopback
-  `127.0.0.1` only, minimal env, provenance-tracked stop via
-  `action=engine_stop`), and any call that would START or RE-START an
-  engine server process — a `model_forge_broker` `claim`/`swap`, a
-  `release` whose restore re-loads a non-resident llama.cpp/vLLM model, or
-  a `model_forge_generate_media` job whose GPU-lane claim/release would
-  (rule key `model-forge:broker_server_start`; the prompt names the
-  engine, model, target and port, and the server binds `127.0.0.1` only).
+  (`model_forge_install` with `action=engine_start`, `execute=true` — `ollama`
+  and `vllm`, bound to loopback `127.0.0.1` only, minimal env, PID-verified
+  provenance-tracked stop via `action=engine_stop`), and any call that would
+  START or RE-START an engine server process — a `model_forge_broker`
+  `claim`/`swap`, a `release` whose restore re-loads a non-resident
+  llama.cpp/vLLM model, or a `model_forge_generate_media` job whose GPU-lane
+  claim/release would (rule key `model-forge:broker_server_start`; the prompt
+  names the engine, model, target and port, and the server binds `127.0.0.1`
+  only; the optional standalone HTTP facade in `model_forge.serve` /
+  `build_server` also defaults to `127.0.0.1`).
   Model pulls are deliberately not approval-gated: they write nothing
   outside the plugin's data directories. A claim/release that starts
   nothing — an HTTP-native engine, or a model that is still resident and

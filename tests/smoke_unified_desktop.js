@@ -169,7 +169,7 @@ const mockCtx = {
       return { ok: true, jobs: [{ job_id: "abc123", state: "running", model: "qwen3:8b", status_text: "pulling layer", done_bytes: 500, total_bytes: 1000 }] };
     }
     if (p === "/engines/local-cli") {
-      return { ok: true, clis: { ollama: { installed: true, managed_running: false }, exo: { installed: true, managed_running: true, managed_pid: 4242 } } };
+      return { ok: true, clis: { ollama: { installed: true, managed_running: false }, vllm: { installed: true, managed_running: true, managed_pid: 4242 }, exo: { installed: true, managed_running: false } } };
     }
     if (p === "/probe") {
       return { ok: true, base_url: "http://127.0.0.1:8188", engines: [{ id: "comfyui", name: "ComfyUI", available: true }], budget_suggestion: { suggested: true, vram_gb: 24 } };
@@ -233,7 +233,8 @@ async function main() {
       assert(s.includes("qwen3:8b"), "models tab should show live Ollama model");
     }
     if (tabId === "engines") {
-      assert(s.includes("Stop Exo"), "engines tab should offer Stop for managed Exo");
+      assert(s.includes("Stop vLLM"), "engines tab should offer Stop for managed vLLM");
+      assert(!s.includes("Start Exo"), "engines tab must not offer loopback Start for Exo");
     }
     if (tabId === "wiring") {
       assert(s.includes("Use ComfyUI (direct)"), "wiring tab should offer direct ComfyUI chip");

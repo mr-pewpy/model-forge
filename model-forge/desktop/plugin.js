@@ -137,7 +137,6 @@ const ENGINE_GUIDE = [
     modalities: ["chat", "vision", "ocr"],
     defaultPort: 52415,
     installMode: "connect_or_manual",
-    canStart: true,
     summary: "Pools Macs and Linux GPU machines on your network into one distributed local cluster.",
     quickStart: "exo",
   },

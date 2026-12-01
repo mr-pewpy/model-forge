@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import base64
 import json
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .aliases import resolve as resolve_alias
 from .engines.base import root_url, route_exists
@@ -137,6 +139,7 @@ def resolve_comfy_lane(model_id: str, *, kind: str = "image",
 
 
 def _read_comfy_output_bytes(output: dict, root: str, *,
+                             default_ext: str = "png",
                              get_bytes=None) -> tuple[bytes, str, str]:
     """Return ``(raw_bytes, ext, view_url)`` for one ComfyWorkflowRunner output.
 
@@ -146,12 +149,12 @@ def _read_comfy_output_bytes(output: dict, root: str, *,
     local_path = output.get("path")
     filename = str(output.get("filename") or "")
     ext = (Path(filename).suffix.lstrip(".").lower() if filename else "")
-    view_url = str(output.get("view_url") or "")
+    view_url = str(output.get("url") or output.get("view_url") or "")
     if local_path:
         p = Path(str(local_path))
         if p.is_file():
             data = p.read_bytes()
-            ext = ext or p.suffix.lstrip(".").lower() or "png"
+            ext = ext or p.suffix.lstrip(".").lower() or default_ext
             return data, ext, view_url
     if not view_url and filename:
         q = urllib.parse.urlencode({
@@ -163,12 +166,48 @@ def _read_comfy_output_bytes(output: dict, root: str, *,
     if not view_url:
         raise RuntimeError("ComfyUI returned no readable output path or view URL")
     # Strict same-origin guard: only fetch /view from the configured ComfyUI root.
-    if not view_url.startswith(root + "/"):
+    root_parts = urllib.parse.urlsplit(root)
+    view_parts = urllib.parse.urlsplit(view_url)
+    if (not view_url.startswith(root + "/")
+            or view_parts.scheme != root_parts.scheme
+            or view_parts.netloc != root_parts.netloc):
         raise RuntimeError("refused ComfyUI view URL outside configured root")
+    if not ext:
+        qs = urllib.parse.parse_qs(view_parts.query)
+        qfn = (qs.get("filename") or [""])[0]
+        if qfn:
+            ext = Path(qfn).suffix.lstrip(".").lower()
     fetch = get_bytes or _http_get_bytes
     data = fetch(view_url)
-    ext = ext or "png"
+    ext = ext or default_ext
     return data, ext, view_url
+
+
+def _extract_comfy_outputs(result: dict) -> list[dict]:
+    """Read output descriptors from ``ComfyWorkflowRunner.run``'s real result shape.
+
+    ``ComfyWorkflowRunner.run`` returns ``{"ok", "output_kind", "files", "urls",
+    "reason", "meta": {"outputs": [{"filename", "subfolder", "type", "path",
+    "url", ...}]}}``. Falls back to pairing top-level ``files`` / ``urls`` when
+    ``meta.outputs`` is absent.
+    """
+    meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+    meta_outputs = meta.get("outputs")
+    if isinstance(meta_outputs, list) and meta_outputs:
+        return [o for o in meta_outputs if isinstance(o, dict)]
+    files = result.get("files") if isinstance(result.get("files"), list) else []
+    urls = result.get("urls") if isinstance(result.get("urls"), list) else []
+    rows: list[dict] = []
+    for idx in range(max(len(files), len(urls))):
+        fpath = str(files[idx]) if idx < len(files) and files[idx] else ""
+        furl = str(urls[idx]) if idx < len(urls) and urls[idx] else ""
+        if fpath or furl:
+            rows.append({
+                "path": fpath,
+                "url": furl,
+                "filename": Path(fpath).name if fpath else "",
+            })
+    return rows
 
 
 def run_comfyui_media(
@@ -178,8 +217,12 @@ def run_comfyui_media(
     kind: str = "image",
     model: str = "",
     aspect_ratio: str = "",
+    duration: int | float | None = None,
     image_url: str = "",
     reference_image_urls: list[str] | None = None,
+    assets_dir: str | Path | None = None,
+    job_id: str = "",
+    timeout_s: float | None = None,
     runner_factory=None,
     get_bytes=None,
 ) -> dict[str, Any]:
@@ -205,18 +248,38 @@ def run_comfyui_media(
         params: dict[str, Any] = {"prompt": str(prompt or "").strip()}
         if aspect_ratio:
             params["aspect_ratio"] = aspect_ratio
+        if duration is not None:
+            params["seconds"] = duration
         if image_url:
             params["image_url"] = image_url
+        elif reference_image_urls:
+            params["image_url"] = reference_image_urls[0]
         if reference_image_urls:
             params["reference_image_urls"] = list(reference_image_urls[:4])
-        result = runner.run(lane, params)
-        outputs = (result.get("outputs") if isinstance(result, dict)
-                   else None) or []
+        resolved_job_id = str(job_id or f"mf-{uuid4().hex[:12]}")
+        run_kwargs: dict[str, Any] = {"job_id": resolved_job_id}
+        if timeout_s is not None:
+            run_kwargs["timeout_s"] = timeout_s
+        if assets_dir is not None:
+            result = runner.run(lane, params, assets_dir=str(assets_dir),
+                                **run_kwargs)
+        else:
+            with tempfile.TemporaryDirectory(prefix="model-forge-comfy-") as tmp:
+                result = runner.run(lane, params, assets_dir=tmp, **run_kwargs)
+        if not isinstance(result, dict):
+            return {"ok": False,
+                    "error": f"ComfyUI workflow {lane} returned invalid payload"}
+        if result.get("ok") is False:
+            return {"ok": False,
+                    "error": str(result.get("reason")
+                                 or f"ComfyUI workflow {lane} failed")}
+        outputs = _extract_comfy_outputs(result)
         if not outputs:
             return {"ok": False,
                     "error": f"ComfyUI workflow {lane} produced no {kind} output"}
+        default_ext = "mp4" if kind == "video" else "png"
         raw, ext, view_url = _read_comfy_output_bytes(
-            outputs[0], root, get_bytes=get_bytes)
+            outputs[0], root, default_ext=default_ext, get_bytes=get_bytes)
         return {
             "ok": True,
             "bytes": raw,

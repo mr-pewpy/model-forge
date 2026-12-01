@@ -870,7 +870,8 @@ def _register_builtin_media_providers(ctx) -> None:
             if mp.detect_media_protocol(base, kind="video") == "comfyui":
                 res = mp.run_comfyui_media(
                     base, text, kind="video", model=model_id,
-                    aspect_ratio=aspect, image_url=image_url,
+                    aspect_ratio=aspect, duration=kwargs.get("duration"),
+                    image_url=image_url,
                 )
                 if not res.get("ok"):
                     return vid_error(error=str(res.get("error")),

@@ -1676,17 +1676,111 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def _read_managed_engine(engine_id: str) -> dict | None:
+def _read_pid_cmdline(pid: int) -> list[str] | None:
+    """Return the live command-line tokens for ``pid``, or ``None`` if unreadable."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    proc_path = f"/proc/{pid}/cmdline"
+    try:
+        raw = open(proc_path, "rb").read()
+        tokens = [t.decode("utf-8", "replace") for t in raw.split(b"\x00") if t]
+        if tokens:
+            return tokens
+    except OSError:
+        pass
+    if os.name == "posix" and not os.path.exists("/proc"):
+        try:
+            res = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "args="],
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return shlex.split(res.stdout.strip())
+        except Exception:  # noqa: BLE001 — fail closed on probe error
+            return None
+    return None
+
+
+def _norm_exe_name(token: str) -> str:
+    name = os.path.basename(str(token or "").strip()).lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name
+
+
+def _is_script_launcher(exe_name: str) -> bool:
+    return (exe_name in ("env", "sh", "bash", "uv")
+            or exe_name.startswith("python"))
+
+
+def _args_match(expected_args: list[str], live_args: list[str]) -> bool:
+    """True when every expected argument token appears in ``live_args`` in order."""
+    if not expected_args:
+        return True
+    it = iter(live_args)
+    return all(tok in it for tok in expected_args)
+
+
+def _pid_matches_command(pid: int, expected_argv, *, cmdline_fn=None) -> bool:
+    """Verify that live ``pid`` still runs the recorded command (PID reuse guard).
+
+    Fails closed (returns False) whenever ``expected_argv`` is empty or the live
+    process command cannot be inspected. Handles both direct binaries (e.g.
+    ``/usr/local/bin/ollama serve``) and interpreter-launched console scripts
+    (e.g. ``/venv/bin/python3 /venv/bin/vllm serve ...``).
+    """
+    expected = [str(a) for a in (expected_argv or []) if str(a)]
+    if not expected:
+        return False
+    reader = cmdline_fn or _read_pid_cmdline
+    try:
+        live = reader(pid)
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(live, (list, tuple)) or not live:
+        return False
+    live_tokens = [str(t) for t in live if str(t)]
+    if not live_tokens:
+        return False
+    want_exe = _norm_exe_name(expected[0])
+    want_rest = expected[1:]
+    live0 = _norm_exe_name(live_tokens[0])
+    if live0 == want_exe and _args_match(want_rest, live_tokens[1:]):
+        return True
+    if (len(live_tokens) >= 2 and _is_script_launcher(live0)
+            and _norm_exe_name(live_tokens[1]) == want_exe
+            and _args_match(want_rest, live_tokens[2:])):
+        return True
+    return False
+
+
+def _read_managed_engine_record(engine_id: str) -> dict | None:
     try:
         p = _managed_engines_dir() / f"{engine_id}.json"
         if not p.is_file():
             return None
         data = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and _pid_alive(int(data.get("pid") or 0)):
+        if isinstance(data, dict):
             return data
     except Exception:  # noqa: BLE001
         pass
     return None
+
+
+def _read_managed_engine(engine_id: str, *, cmdline_fn=None) -> dict | None:
+    data = _read_managed_engine_record(engine_id)
+    if not data:
+        return None
+    pid = int(data.get("pid") or 0)
+    if not _pid_alive(pid):
+        return None
+    if not _pid_matches_command(pid, data.get("argv") or [],
+                                cmdline_fn=cmdline_fn):
+        return None
+    return data
 
 
 def local_engine_clis() -> dict:
@@ -1704,7 +1798,7 @@ def local_engine_clis() -> dict:
     out = {}
     for eid, binary in bins.items():
         path = shutil.which(binary) or ""
-        managed = _read_managed_engine(eid) if eid in ("ollama", "exo", "vllm") else None
+        managed = _read_managed_engine(eid) if eid in ("ollama", "vllm") else None
         out[eid] = {
             "binary": binary,
             "installed": bool(path),
@@ -1753,23 +1847,15 @@ def engine_start_plan(engine_id: str, model_id: str = "", *,
                        "127.0.0.1:11434 with a minimal environment."),
         }
     if key == "exo":
-        if not which("exo"):
-            return {
-                "ok": False,
-                "action": "engine_not_installed",
-                "engine": "exo",
-                "detail": "exo CLI not found on PATH — install Exo first.",
-            }
         return {
-            "ok": True,
-            "action": "engine_start_plan",
+            "ok": False,
+            "action": "manual_launch_required",
             "engine": "exo",
-            "argv": ["exo"],
-            "env_extra": {},
-            "endpoint": "http://127.0.0.1:52415",
-            "port": 52415,
-            "detail": ("Launches the local Exo node on port 52415 with a "
-                       "minimal environment."),
+            "detail": (
+                "Exo runs as a LAN cluster node rather than a loopback-only "
+                "127.0.0.1 server — start it manually in your terminal and "
+                "connect its URL."
+            ),
         }
     if key == "vllm":
         if not which("vllm"):
@@ -1811,13 +1897,13 @@ def engine_start_plan(engine_id: str, model_id: str = "", *,
 
 
 def start_local_engine(engine_id: str, model_id: str = "", *,
-                       which_fn=None, popen_fn=None) -> dict:
+                       which_fn=None, popen_fn=None, cmdline_fn=None) -> dict:
     """Spawn an approved local engine (shell=False, minimal env, 127.0.0.1)."""
     plan = engine_start_plan(engine_id, model_id=model_id, which_fn=which_fn)
     if not plan.get("ok"):
         return plan
     key = plan["engine"]
-    existing = _read_managed_engine(key)
+    existing = _read_managed_engine(key, cmdline_fn=cmdline_fn)
     if existing is not None:
         return {
             "ok": True,
@@ -1864,13 +1950,20 @@ def start_local_engine(engine_id: str, model_id: str = "", *,
     }
 
 
-def stop_local_engine(engine_id: str, *, kill_fn=None) -> dict:
-    """Stop a local engine ONLY when Model Forge itself started it."""
+def stop_local_engine(engine_id: str, *, kill_fn=None,
+                      cmdline_fn=None) -> dict:
+    """Stop a local engine ONLY when Model Forge started it and the PID still
+    runs the recorded command (guards against PID reuse)."""
     key = str(engine_id or "").strip().lower()
     if not key:
         return {"ok": False, "error": "engine required"}
-    rec = _read_managed_engine(key)
-    if rec is None:
+    rec = _read_managed_engine_record(key)
+    if rec is None or not _pid_alive(int(rec.get("pid") or 0)):
+        if rec is not None:
+            try:
+                (_managed_engines_dir() / f"{key}.json").unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
         return {
             "ok": False,
             "action": "not_managed_by_model_forge",
@@ -1880,6 +1973,23 @@ def stop_local_engine(engine_id: str, *, kill_fn=None) -> dict:
                        "without provenance."),
         }
     pid = int(rec["pid"])
+    if not _pid_matches_command(pid, rec.get("argv") or [],
+                                cmdline_fn=cmdline_fn):
+        try:
+            (_managed_engines_dir() / f"{key}.json").unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "ok": False,
+            "action": "pid_reused",
+            "engine": key,
+            "pid": pid,
+            "detail": (
+                f"Refused to send SIGTERM to PID {pid}: live process command "
+                f"no longer matches Model Forge's recorded {key} command "
+                "(possible PID reuse)."
+            ),
+        }
     killer = kill_fn or os.kill
     try:
         killer(pid, signal.SIGTERM)

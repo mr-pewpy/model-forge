@@ -199,7 +199,7 @@ INSTALL = {
                     "approves — denial or timeout runs nothing. "
                     "'engine_start' plans (execute=false) or launches "
                     "(execute=true, approval-gated, loopback 127.0.0.1 only) "
-                    "an installed local engine (ollama, exo, vllm). "
+                    "an installed local engine (ollama, vllm). "
                     "'engine_stop' stops a local engine started by Model Forge. "
                     "'mark_installed' records that model_id's weights are "
                     "present on target."
