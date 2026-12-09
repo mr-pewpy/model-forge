@@ -50,8 +50,9 @@ VM 203 (`gaming`) remained `running` with `03:00.0` bound to `vfio-pci` througho
 6. **Bug A — `ComfyWorkflowRunner._submit` transient `URLError` / `Connection refused` flake (`engines/comfyui.py`):** Back-to-back gen requests and `--novram` restarts briefly refused port `18188` before nginx/ComfyUI answered 405/200, causing Attempt 1 failures. Added bounded `connect_retries=10` × `connect_retry_sleep_s=3.0` (27 s window) separate from the 405 cold-boot budget, catching `URLError`, `OSError`, and `http.client.HTTPException`.
 7. **Bug B — Stale `Qwen/Qwen3.8-27B-FP8` advertised in `/v1/models` aliases (`facade.py`):** Even with `LLM_CANONICAL_ID="SC117/Qwen4-35B-A3B-abliterated"`, `DEFAULT_ALIASES` entries still emitted `alias_of: "Qwen/Qwen3.8-27B-FP8"`. Remapped chat-lane alias targets in `catalog()` and `handle_chat()` to `config.llm_canonical_id` when customized.
 8. **Bug C — `models_loaded` silently truncated to 8 items (`engines/openai_compat.py`):** `served_models()` sliced `[:8]`, clipping `gen/h3-i2v`, `gen/h3-r2v`, `gen/wan22-t2v`, and `gen/wan22-i2v` from `model_forge_status`. Removed the cap on `models_loaded` while keeping `detail` concise (`first 8 (+N more)`).
+9. **Bug #9 — `mf-facade` missing `GET /openapi.json` broke `route_exists()` and `model_forge_generate_media` (`facade.py`):** Invoking `model_forge_generate_media(modality="image", target="ai-lxc", model="gen/z-image-turbo", ...)` failed with `action: "route_missing"` because `route_exists()` probed `GET /openapi.json` (404), `GET /v1/images/generations` (404), and `POST /v1/images/generations {}` (404 `unknown gen model ''`). Added `GET /openapi.json` to `FacadeHandler.do_GET` returning an OpenAPI 3.1.0 manifest of all routes served by the facade, fixing `route_exists()` at Probe Step 1 without changing unknown-model 404 semantics.
 
-All 8 fixes are covered by unit tests (`tests/test_single_gpu_upgrade.py`, `tests/test_comfyui_runner.py`; **929 passed**).
+All 9 fixes are covered by unit tests (`tests/test_single_gpu_upgrade.py`, `tests/test_comfyui_runner.py`; **930 passed**).
 
 ---
 

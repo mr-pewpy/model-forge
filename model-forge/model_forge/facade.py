@@ -1544,6 +1544,8 @@ def make_handler(service: FacadeService):
             try:
                 if path == "/health":
                     self._send(200, json.dumps(service.health()).encode())
+                elif path == "/openapi.json":
+                    self._send(200, json.dumps(_OPENAPI_SPEC).encode())
                 elif path == "/v1/models":
                     self._send(200, json.dumps(service.catalog()).encode())
                 elif len(seg) == 3 and seg[:2] == ["v1", "videos"]:
@@ -1618,6 +1620,26 @@ def make_handler(service: FacadeService):
             self._send(status, body)
 
     return FacadeHandler
+
+
+_OPENAPI_SPEC: dict = {
+    "openapi": "3.1.0",
+    "info": {"title": "model-forge facade", "version": "1.0.0"},
+    "paths": {
+        "/health": {"get": {"summary": "Facade and lane health"}},
+        "/openapi.json": {"get": {"summary": "OpenAPI route manifest"}},
+        "/v1/models": {"get": {"summary": "List advertised models and aliases"}},
+        "/v1/chat/completions": {"post": {"summary": "Chat completions passthrough"}},
+        "/v1/images/generations": {"post": {"summary": "Synchronous image generation"}},
+        "/v1/videos": {"post": {"summary": "Submit async video generation job"}},
+        "/v1/videos/{id}": {"get": {"summary": "Poll async video generation job"}},
+        "/v1/videos/{id}/content": {"get": {"summary": "Download completed video asset"}},
+        "/v1/videos/generations": {"post": {"summary": "Synchronous video generation"}},
+        "/jobs/{id}": {"get": {"summary": "Inspect generation job record"}},
+        "/upload": {"post": {"summary": "Upload reference image asset"}},
+        "/assets/{id}/{filename}": {"get": {"summary": "Download generated asset"}},
+    },
+}
 
 
 def build_server(config: FacadeConfig | None = None, host: str = "127.0.0.1",

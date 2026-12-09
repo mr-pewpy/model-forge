@@ -376,3 +376,30 @@ def test_openai_compat_returns_all_models_without_8_item_cap(monkeypatch):
     assert st.available is True
     assert list(st.models_loaded) == ids
     assert "(+6 more)" in st.detail
+
+
+def test_facade_openapi_json_and_route_exists():
+    import threading
+    from model_forge.engines.base import route_exists
+
+    srv = facade.build_server(host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        root = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{root}/openapi.json", timeout=2.0) as resp:
+            assert resp.status == 200
+            spec = json.loads(resp.read().decode("utf-8"))
+        assert spec["openapi"] == "3.1.0"
+        assert "/v1/images/generations" in spec["paths"]
+        assert "/v1/videos" in spec["paths"]
+        assert "/v1/videos/generations" in spec["paths"]
+        assert route_exists(root, "/v1/images/generations") is True
+        assert route_exists(root, "/v1/videos") is True
+        assert route_exists(root, "/v1/videos/generations") is True
+        assert route_exists(root, "/v1/nonexistent") is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2.0)
