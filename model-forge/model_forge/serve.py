@@ -59,6 +59,7 @@ from .facade import (
     make_handler,
 )
 from .registry import ModelEntry, registry_bookings
+from .workflows import load_workflows
 
 __all__ = [
     "build_stack",
@@ -148,6 +149,7 @@ def topology_entries(config: "FacadeConfig | None" = None) -> tuple[ModelEntry, 
                 "health_url": config.gen_health_url,
                 "boot_budget_s": float(config.gen_boot_s),
                 "gpu_count": 1,
+                "expected_gpu_device": config.gen_gpu_device,
             },
         ),
     )
@@ -192,7 +194,13 @@ def topology_bookings(config: "FacadeConfig | None" = None) -> dict[str, dict]:
                   "load_s": chat_boot},
     }
     reg = registry_bookings()
-    for wf in GEN_WORKFLOW_IDS:
+    wf_ids = list(GEN_WORKFLOW_IDS)
+    if config is not None and (config.workflows_dir or config.workflows_manifest):
+        active_wfs = load_workflows(config.workflows_dir, config.workflows_manifest)
+        for wid in active_wfs:
+            if wid not in wf_ids:
+                wf_ids.append(wid)
+    for wf in wf_ids:
         fp = reg.get(wf)
         vram = float(fp["vram_gb"]) if fp else GEN_CARD_CEILING_GB
         bookings[wf] = {
@@ -261,8 +269,17 @@ def build_stack(config: FacadeConfig | None = None, *,
             adapters[lifecycle.engine_id] = lifecycle
 
     orchestrator = Orchestrator(ledger, planner, adapters, clock=clock)
-    runner = comfy_runner or ComfyWorkflowRunner(
-        config.comfy_base_url, http=http, output_dir=config.comfy_output_dir)
+    if comfy_runner is not None:
+        runner = comfy_runner
+    else:
+        wf_override = (
+            load_workflows(config.workflows_dir, config.workflows_manifest)
+            if (config.workflows_dir or config.workflows_manifest)
+            else None
+        )
+        runner = ComfyWorkflowRunner(
+            config.comfy_base_url, http=http, output_dir=config.comfy_output_dir,
+            workflows=wf_override)
     service = FacadeService(config, orchestrator=orchestrator, runner=runner)
 
     return {
@@ -325,6 +342,11 @@ _ENV_TO_FIELD = {
     # the 2026-09-22 incident this guards against). Also FACADE_CONFIG
     # settable under either spelling.
     "COMFY_ARGS_FILE": "comfy_args_file",
+    "WORKFLOWS_DIR": "workflows_dir",
+    "WORKFLOWS_MANIFEST": "workflows_manifest",
+    "GEN_ARGS_BY_WORKFLOW": "gen_args_by_workflow",
+    "MIN_REASONING_MAX_TOKENS": "min_reasoning_max_tokens",
+    "GEN_GPU_DEVICE": "gen_gpu_device",
 }
 
 # The fields a file or an explicit override may set: exactly those reachable
@@ -425,6 +447,13 @@ def resolve_settings(env: dict | None = None, config_file: str | None = None,
             field_kwargs[fkey] = float(field_kwargs[fkey])
     if "chat_gpu_count" in field_kwargs and not isinstance(field_kwargs["chat_gpu_count"], int):
         field_kwargs["chat_gpu_count"] = int(field_kwargs["chat_gpu_count"])
+    if "min_reasoning_max_tokens" in field_kwargs and not isinstance(field_kwargs["min_reasoning_max_tokens"], int):
+        field_kwargs["min_reasoning_max_tokens"] = int(field_kwargs["min_reasoning_max_tokens"])
+    if "gen_args_by_workflow" in field_kwargs and isinstance(field_kwargs["gen_args_by_workflow"], str):
+        parsed_map = json.loads(field_kwargs["gen_args_by_workflow"] or "{}")
+        if not isinstance(parsed_map, dict):
+            raise ValueError("GEN_ARGS_BY_WORKFLOW must be a JSON object")
+        field_kwargs["gen_args_by_workflow"] = {str(k): str(v) for k, v in parsed_map.items()}
     try:
         port_int = int(str(resolved_port))
     except (TypeError, ValueError):

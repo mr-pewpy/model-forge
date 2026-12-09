@@ -74,6 +74,7 @@ import collections
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -1364,12 +1365,14 @@ class DockerContainerLifecycle(EngineLifecycle):
 
     def __init__(self, engine_id, *, container: str, health_url: str,
                  boot_budget_s: float, gpu_count: int = 1, runner=None,
-                 sleep=None, clock=None, stop_budget_s: float = 60.0):
+                 sleep=None, clock=None, stop_budget_s: float = 60.0,
+                 expected_gpu_device: str = ""):
         self.engine_id = str(engine_id)
         self._container = str(container)
         self._health_url = str(health_url)
         self._boot_budget_s = float(boot_budget_s)
         self._gpu_count = int(gpu_count)
+        self._expected_gpu_device = str(expected_gpu_device or "").strip()
         self._runner = runner or _run_docker
         self._sleep = sleep or time.sleep
         self._clock = clock or time.monotonic
@@ -1597,6 +1600,88 @@ class DockerContainerLifecycle(EngineLifecycle):
                 "container": self._container, "gpu_count": self._gpu_count,
                 "reason": f"container {self._container!r} is {state} "
                           f"({source})"}
+
+    def verify_gpu_env_guard(self) -> dict:
+        """Inspect ``/opt/ai-dock/etc/environment.sh`` inside the running
+        container and repair any conflicting ``CUDA_VISIBLE_DEVICES`` export.
+
+        Fail-soft: if ``expected_gpu_device`` is unset or the file does not
+        exist (non-ai-dock images), returns ``ok: True, changed: False``."""
+        expected = self._expected_gpu_device
+        if not expected:
+            return {"ok": True, "checked": False, "changed": False,
+                    "reason": "expected_gpu_device not configured"}
+        if not re.fullmatch(r"[0-9,]+", expected):
+            return {"ok": False, "checked": False, "changed": False,
+                    "reason": f"invalid expected_gpu_device {expected!r}"}
+
+        def _exec(argv: list[str]) -> tuple[int, str]:
+            proc = self._runner(["exec", self._container, *argv])
+            if proc is None:
+                return 1, ""
+            if hasattr(proc, "communicate"):
+                out, _err = proc.communicate(timeout=10.0)
+                rc = int(getattr(proc, "returncode", 0) or 0)
+            else:
+                out = getattr(proc, "stdout", "")
+                rc = int(getattr(proc, "returncode", 0) or 0)
+            if isinstance(out, bytes):
+                out = out.decode("utf-8", "replace")
+            return rc, str(out or "")
+
+        try:
+            rc, content = _exec(["cat", "/opt/ai-dock/etc/environment.sh"])
+        except Exception as exc:
+            return {"ok": True, "checked": False, "changed": False,
+                    "reason": f"docker exec failed (fail-soft): {exc}"}
+        if rc != 0:
+            return {"ok": True, "checked": True, "changed": False,
+                    "reason": "/opt/ai-dock/etc/environment.sh not present "
+                              "(non-ai-dock image)"}
+
+        match = re.search(
+            r"^\s*(?:export\s+)?CUDA_VISIBLE_DEVICES=([^\n#]+)",
+            content,
+            flags=re.MULTILINE,
+        )
+        if not match:
+            return {"ok": True, "checked": True, "changed": False,
+                    "device": expected,
+                    "reason": "no CUDA_VISIBLE_DEVICES override in environment.sh"}
+        current = match.group(1).strip().strip("'\"")
+        if current == expected:
+            return {"ok": True, "checked": True, "changed": False,
+                    "device": expected,
+                    "reason": f"CUDA_VISIBLE_DEVICES already pinned to {expected!r}"}
+
+        sed_expr = (
+            f"s|^.*CUDA_VISIBLE_DEVICES=.*$|"
+            f"export CUDA_VISIBLE_DEVICES='{expected}'|"
+        )
+        try:
+            w_rc, _ = _exec(["sed", "-i", sed_expr,
+                             "/opt/ai-dock/etc/environment.sh"])
+        except Exception as exc:
+            return {"ok": False, "checked": True, "changed": False,
+                    "previous": current, "device": expected,
+                    "reason": f"rewriting environment.sh failed: {exc}"}
+        if w_rc != 0:
+            return {"ok": False, "checked": True, "changed": False,
+                    "previous": current, "device": expected,
+                    "reason": f"sed exited {w_rc} rewriting environment.sh"}
+
+        restarted = False
+        try:
+            r_rc, _ = _exec(["supervisorctl", "restart", "comfyui"])
+            restarted = (r_rc == 0)
+        except Exception:
+            restarted = False
+
+        return {"ok": True, "checked": True, "changed": True,
+                "previous": current, "device": expected,
+                "restarted": restarted,
+                "reason": f"rewrote CUDA_VISIBLE_DEVICES from {current!r} to "
+                          f"{expected!r} (comfyui restarted={restarted})"}
 
 
 def _systemctl_argv(args: list) -> list:
@@ -1880,7 +1965,9 @@ def runtime_lifecycle_for(entry, **seams):
     return DockerContainerLifecycle(
         engine_id, container=runtime["name"],
         health_url=runtime["health_url"], boot_budget_s=float(budget),
-        gpu_count=int(runtime.get("gpu_count", 1)), **seams)
+        gpu_count=int(runtime.get("gpu_count", 1)),
+        expected_gpu_device=str(runtime.get("expected_gpu_device") or ""),
+        **seams)
 
 
 class MayaLifecycle(EngineLifecycle):

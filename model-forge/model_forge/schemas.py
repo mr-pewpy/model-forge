@@ -159,6 +159,13 @@ TARGET_ADD = {
                 "type": "string",
                 "description": "Free-form note, e.g. 'NVIDIA A100, 80 GB'.",
             },
+            "ssh_host": {
+                "type": "string",
+                "description": (
+                    "Optional SSH host alias or user@host for approved remote "
+                    "engine provisioning (strictly [A-Za-z0-9._@-]+, no leading '-')."
+                ),
+            },
         },
         "required": ["id", "base_url"],
     },

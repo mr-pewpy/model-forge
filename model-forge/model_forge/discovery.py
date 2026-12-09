@@ -75,21 +75,60 @@ def fetch_json(url: str, timeout: float = HTTP_TIMEOUT_S):
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
+def _infer_engine_hint(mid: str, pipeline_tag: str, tags: list[str] | tuple[str, ...]) -> str:
+    """Heuristic engine hint for a live HuggingFace model row."""
+    lower_id = mid.lower()
+    lower_tags = {str(t).lower() for t in (tags or ()) if t}
+    is_gguf = "gguf" in lower_id or "gguf" in lower_tags
+    if pipeline_tag in ("text-to-image", "image-to-image", "text-to-video",
+                        "image-to-video", "text-to-3d", "image-to-3d"):
+        return "comfyui"
+    if not is_gguf and (
+        "diffusers" in lower_tags
+        or any(tok in lower_id for tok in ("flux", "sdxl", "comfy", "wan2", "ltx-video"))
+    ):
+        return "comfyui"
+    if is_gguf:
+        moe_tokens = ("moe", "deepseek", "mixtral", "qwen3-235b", "qwen3-30b-a3b",
+                      "235b", "671b", "405b", "120b")
+        if any(tok in lower_id for tok in moe_tokens) or "moe" in lower_tags:
+            return "strata"
+        return "llamacpp"
+    return "vllm"
+
+
 def _row(item: dict) -> dict:
     """Normalize one HF API model row to the fresh-result shape."""
     mid = str(item.get("id") or item.get("modelId") or "")
-    last_modified = str(item.get("lastModified") or "")[:10]  # YYYY-MM-DD
+    raw_ts = str(
+        item.get("lastModified")
+        or item.get("last_modified")
+        or item.get("createdAt")
+        or ""
+    ).strip()
+    last_modified = raw_ts[:10] if raw_ts else ""  # YYYY-MM-DD
     try:
         downloads = int(item.get("downloads") or 0)
     except (TypeError, ValueError):
         downloads = 0
+    pipeline_tag = str(item.get("pipeline_tag") or "")
+    raw_tags = item.get("tags")
+    tags = raw_tags if isinstance(raw_tags, list) else []
+    engine_hint = _infer_engine_hint(mid, pipeline_tag, tags)
     return {
         "id": mid,
         "last_modified": last_modified,
         "downloads": downloads,
-        "pipeline_tag": str(item.get("pipeline_tag") or ""),
+        "pipeline_tag": pipeline_tag,
         "url": "https://huggingface.co/" + mid,
         "status": "fresh",
+        "engine_hint": engine_hint,
+        "installable": True,
+        "install_hint": (
+            f'model_forge_install(model_id="{mid}", engine="{engine_hint}")'
+            if mid else ""
+        ),
+        "fit_provenance": "heuristic",
     }
 
 

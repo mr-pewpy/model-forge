@@ -197,7 +197,7 @@ def test_health_fail_soft_when_probe_raises():
     health = svc.health()
     assert health["llm"] is False       # raising probe -> fail-soft default
     assert health["comfy"] is True
-    assert health["mode"] == "unknown"  # missing probe -> default
+    assert health["mode"] == "gen"      # derived from llm=False, comfy=True
     assert health["ok"] is False
 
 

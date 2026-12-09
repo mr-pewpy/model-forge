@@ -187,8 +187,8 @@ def test_detect_engines_probes_detectors_in_parallel(monkeypatch):
     start = time.monotonic()
     out = detect_engines("http://x:1")
     elapsed = time.monotonic() - start
-    assert len(calls) == 10         # every adapter probed exactly once-chain
-    assert len(out) == 8            # and every detector still yields a row
+    assert len(calls) == 11         # every adapter probed exactly once-chain
+    assert len(out) == 9            # and every detector still yields a row
     assert elapsed < 1.5            # sequential would be >= 3.0 s
 
 
@@ -207,8 +207,8 @@ def test_detect_engines_order_stable_when_probes_finish_out_of_order(monkeypatch
     monkeypatch.setattr("urllib.request.urlopen", _fake)
     out = detect_engines("http://x:1")
     ids = [e.id for e in out]
-    assert ids == ["llamacpp", "strata", "maya", "comfyui", "vllm", "sglang",
-                   "exo", "openai-compatible"]
+    assert ids == ["model-forge-facade", "llamacpp", "strata", "maya",
+                   "comfyui", "vllm", "sglang", "exo", "openai-compatible"]
     assert ids.index("llamacpp") < ids.index("sglang")
 
 
@@ -653,7 +653,7 @@ def test_extra_roots_probes_declared_roots_and_labels_rows(monkeypatch):
     # every declared-root row carries the provenance label; base rows do not
     declared = [e for e in out if e.source == "user-declared"]
     base = [e for e in out if e.source != "user-declared"]
-    assert len(declared) == 8 and len(base) == 8
+    assert len(declared) == 9 and len(base) == 9
     assert not any(e.source == "user-declared" for e in base)
 
 
@@ -704,8 +704,8 @@ def test_extra_roots_dedupes_repeated_and_skips_empty(monkeypatch):
                          extra_roots=["http://decl:9000", "", "http://decl:9000/"])
     declared = [e for e in out if e.source == "user-declared"]
     # repeated and empty declarations probe the root once and yield one group
-    assert len(declared) == 8
-    assert sum(1 for u in seen if u.startswith("http://decl:9000/")) == 10
+    assert len(declared) == 9
+    assert sum(1 for u in seen if u.startswith("http://decl:9000/")) == 11
 
 
 def test_extra_roots_absent_behavior_is_unchanged(monkeypatch):

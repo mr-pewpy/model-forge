@@ -28,6 +28,16 @@ _TIMEOUT_S = 30.0
 # is rejected before it reaches the jobs path (no traversal, no odd bytes).
 _JOB_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 _DOWNLOAD_SUBDIR = "downloads"
+HF_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def is_hf_repo_id(model_id: str) -> bool:
+    """True when ``model_id`` is a valid HuggingFace ``owner/repo`` slug."""
+    s = str(model_id or "").strip()
+    if not HF_REPO_RE.fullmatch(s):
+        return False
+    owner, _, repo = s.partition("/")
+    return owner not in (".", "..") and repo not in (".", "..")
 
 
 def _jobs_dir() -> Path:

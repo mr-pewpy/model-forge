@@ -38,9 +38,11 @@ raising probe reports a negative readiness, never an exception).
 from __future__ import annotations
 
 import json
+import logging
 import math
 import mimetypes
 import os
+import subprocess
 import threading
 import time
 import urllib.error
@@ -52,6 +54,13 @@ from typing import Callable
 from uuid import uuid4
 
 from .aliases import DEFAULT_ALIASES, resolve
+
+logger = logging.getLogger(__name__)
+
+try:  # pragma: no cover
+    from .workflows import load_workflows as _load_workflows
+except Exception:  # pragma: no cover
+    _load_workflows = None
 
 # The canonicalize-then-strip-'gen/' resolver is sibling B2's seam
 # (model_forge.aliases.workflow_id_for). It may not be on disk when this module
@@ -361,6 +370,15 @@ class FacadeConfig:
     # h3 video run OOMd afterwards (the h3 models REQUIRE ``--novram`` on
     # smaller cards). See :func:`comfy_args_state`.
     comfy_args_file: str = ""
+    # P0.2: dynamic/config-driven workflow registry
+    workflows_dir: str = ""
+    workflows_manifest: str = ""
+    # P2.1: per-workflow comfy_args.conf overrides
+    gen_args_by_workflow: dict[str, str] = field(default_factory=dict)
+    # P2.2: Strata reasoning-token max_tokens floor (0 = disabled)
+    min_reasoning_max_tokens: int = 0
+    # P2.3: expected GPU device index for ComfyUI container ai-dock guard
+    gen_gpu_device: str = ""
 
     @classmethod
     def from_env(cls, **overrides) -> "FacadeConfig":
@@ -395,6 +413,8 @@ def comfy_args_state(path: str) -> str:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "unchecked"
+    if not text.strip():
+        return ""
     return "novram-ok" if "--novram" in text.split() else "novram-missing"
 
 
@@ -425,7 +445,8 @@ def comfy_args_for(kind: str) -> str:
     return GEN_ARGS_BY_WORKLOAD.get(str(kind or "").strip().lower(), "")
 
 
-def flip_comfy_args(path: str, kind: str) -> dict:
+def flip_comfy_args(path: str, kind: str, *,
+                    desired_args: str | None = None) -> dict:
     """Make the ComfyUI args file carry the per-workload args for ``kind``.
 
     WHY: the args file has been silently emptied in a real deployment
@@ -451,7 +472,7 @@ def flip_comfy_args(path: str, kind: str) -> dict:
         return {"ok": True, "changed": False, "path": "", "args": "",
                 "reason": "no ComfyUI args file configured (comfy_args_file "
                           "unset) — args are not managed"}
-    desired = comfy_args_for(kind)
+    desired = comfy_args_for(kind) if desired_args is None else str(desired_args)
     try:
         current = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -473,6 +494,93 @@ def flip_comfy_args(path: str, kind: str) -> dict:
             "reason": f"{path} now carries the {kind or 'unknown'} workload "
                       f"args ({desired or 'none'}) — the lane must restart "
                       f"to bind them"}
+
+
+def _read_proc_meminfo() -> tuple[float | None, float | None]:
+    """Parse ``/proc/meminfo`` for ``(ram_total_gb, ram_available_gb)``."""
+    try:
+        text = Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    total_kb: int | None = None
+    avail_kb: int | None = None
+    for line in text.splitlines():
+        if line.startswith("MemTotal:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                total_kb = int(parts[1])
+        elif line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                avail_kb = int(parts[1])
+    to_gb = lambda kb: round(kb / (1024.0 * 1024.0), 2) if kb is not None else None
+    return to_gb(total_kb), to_gb(avail_kb)
+
+
+def probe_local_hardware(config: FacadeConfig | None = None) -> dict:
+    """Probe local GPUs via bounded ``nvidia-smi`` + host RAM via ``/proc/meminfo``.
+
+    Fails soft to configured topology numbers when ``nvidia-smi`` is unavailable."""
+    ram_total_gb, ram_avail_gb = _read_proc_meminfo()
+    gpus: list[dict] = []
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.total,memory.used,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            for raw_line in proc.stdout.splitlines():
+                parts = [p.strip() for p in raw_line.split(",")]
+                if len(parts) < 5:
+                    continue
+                try:
+                    idx = int(parts[0])
+                    name = parts[1]
+                    tot = round(float(parts[2]) / 1024.0, 2)
+                    used = round(float(parts[3]) / 1024.0, 2)
+                    free = round(float(parts[4]) / 1024.0, 2)
+                except (ValueError, TypeError):
+                    continue
+                gpus.append({
+                    "index": idx,
+                    "name": name,
+                    "vram_total_gb": tot,
+                    "vram_used_gb": used,
+                    "vram_free_gb": free,
+                })
+    except Exception:
+        gpus = []
+
+    if gpus:
+        return {
+            "gpu_count": len(gpus),
+            "vram_total_gb": round(sum(g["vram_total_gb"] for g in gpus), 2),
+            "vram_used_gb": round(sum(g["vram_used_gb"] for g in gpus), 2),
+            "vram_free_gb": round(sum(g["vram_free_gb"] for g in gpus), 2),
+            "ram_total_gb": ram_total_gb,
+            "ram_available_gb": ram_avail_gb,
+            "gpus": gpus,
+            "source": "nvidia-smi",
+        }
+
+    return {
+        "gpu_count": int(config.chat_gpu_count) if config else 2,
+        "vram_total_gb": float(config.machine_vram_gb) if config else 48.0,
+        "vram_used_gb": None,
+        "vram_free_gb": None,
+        "ram_total_gb": ram_total_gb,
+        "ram_available_gb": ram_avail_gb,
+        "gpus": [],
+        "source": "configured",
+    }
 
 
 # An upstream call: (raw_body_bytes, headers) -> (status:int, body:bytes).
@@ -562,10 +670,25 @@ class FacadeService:
                  jobs: JobStore | None = None,
                  dispatch: Callable[[Callable[[], None]], None] | None = None,
                  sleep: Callable[[float], None] | None = None,
-                 clock: Callable[[], float] | None = None):
+                 clock: Callable[[], float] | None = None,
+                 hardware_probe: Callable[[], dict] | None = None):
         self.config = config or FacadeConfig.from_env()
-        self.aliases = DEFAULT_ALIASES if aliases is None else aliases
-        self.models = models_advertised if models_advertised is not None else MODELS_ADVERTISED
+        self.aliases = dict(DEFAULT_ALIASES) if aliases is None else dict(aliases)
+        self.models = dict(MODELS_ADVERTISED) if models_advertised is None else dict(models_advertised)
+        self._workflows: dict | None = None
+        if (self.config.workflows_dir or self.config.workflows_manifest) and _load_workflows is not None:
+            active_wfs = _load_workflows(
+                self.config.workflows_dir, self.config.workflows_manifest
+            )
+            self._workflows = active_wfs
+            self._gen_models: dict[str, str] = {
+                f"gen/{wid}": wf.output_kind for wid, wf in active_wfs.items()
+            }
+            for wid, wf in active_wfs.items():
+                for alias in getattr(wf, "aliases", ()) or ():
+                    self.aliases.setdefault(alias, f"gen/{wid}")
+        else:
+            self._gen_models = dict(GEN_MODELS)
         self._upstream = upstream or self._urllib_upstream()
         # ``gate`` is an explicit override kept for tests. In production the
         # chat admission is driven by the orchestrator waiter seam; ``None``
@@ -584,6 +707,14 @@ class FacadeService:
         # drives it with a fake clock and records the polls it makes.
         self._sleep = sleep or time.sleep
         self._clock = clock or time.monotonic
+        # P0.1: hardware telemetry probe (cached ~10s, injectable for tests)
+        self._hardware_probe = hardware_probe or (lambda: probe_local_hardware(self.config))
+        self._hw_cache: dict | None = None
+        self._hw_cache_ts: float = -1e9
+        # P2.2: reasoning-token truncation telemetry + per-thread response headers
+        self._reasoning_truncated_count: int = 0
+        self._last_warning: str = ""
+        self._thread_local = threading.local()
 
     # -- upstream default (urllib; the passthrough fix lives in handle_chat) --
 
@@ -619,21 +750,25 @@ class FacadeService:
         data.append(_enrich({"id": chat_id, "object": "model", "created": 0,
                              "owned_by": chat_engine},
                             meta=self.models.get(chat_id)))
-        for mid, kind in GEN_MODELS.items():
+        for mid, kind in self._gen_models.items():
             data.append(_enrich({"id": mid, "object": "model", "created": 0,
                                  "owned_by": "comfyui", "output_kind": kind,
-                                 "kind": kind}))
+                                 "kind": kind},
+                                meta=self.models.get(mid)))
         for alias, target in self.aliases.items():
             resolved_target = chat_id if target == CHAT_MODEL_ID else target
-            owned = chat_engine if resolved_target == chat_id else _owned_by(resolved_target)
+            owned = (
+                chat_engine if resolved_target == chat_id
+                else ("comfyui" if resolved_target in self._gen_models else _owned_by(resolved_target))
+            )
             entry = {"id": alias, "object": "model", "created": 0,
                      "owned_by": owned, "alias_of": resolved_target}
             # output_kind/kind live in GEN_MODELS, not MODELS_ADVERTISED, so a
             # gen-lane alias must inherit them explicitly — otherwise a client
             # routing on output_kind sees the alias as untyped (the canonical
             # id it points at is advertised with a kind).
-            if resolved_target in GEN_MODELS:
-                kind = GEN_MODELS[resolved_target]
+            if resolved_target in self._gen_models:
+                kind = self._gen_models[resolved_target]
                 entry["output_kind"] = kind
                 entry["kind"] = kind
             data.append(_enrich(entry, meta=self.models.get(resolved_target)))
@@ -667,20 +802,126 @@ class FacadeService:
 
         return _probe
 
-    def health(self) -> dict:
-        """Lane readiness, fail-soft (mirrors the broker's /health loosely).
+    def _get_hardware(self) -> dict:
+        """Cached (~10s) hardware telemetry, fail-soft."""
+        now = self._clock()
+        if self._hw_cache is not None and (now - self._hw_cache_ts) < 10.0:
+            return dict(self._hw_cache)
+        try:
+            hw = self._hardware_probe()
+            if isinstance(hw, dict):
+                self._hw_cache = dict(hw)
+                self._hw_cache_ts = now
+                return dict(hw)
+        except Exception:
+            pass
+        return {
+            "gpu_count": int(self.config.chat_gpu_count),
+            "vram_total_gb": float(self.config.machine_vram_gb),
+            "vram_used_gb": None,
+            "vram_free_gb": None,
+            "ram_total_gb": None,
+            "ram_available_gb": None,
+            "gpus": [],
+            "source": "configured",
+        }
 
-        ``comfy_args`` surfaces the serve preflight's ``--novram`` verdict for
-        the ComfyUI args file (see :func:`comfy_args_state`): ``novram-ok`` /
-        ``novram-missing`` / ``unchecked``. It is read live so the field can
-        never drift from the file on disk.
+    def _facade_capabilities(self) -> list[str]:
+        caps = ["chat"]
+        chat_id = self.config.llm_canonical_id or CHAT_MODEL_ID
+        chat_meta = self.models.get(chat_id) or {}
+        if (chat_meta.get("capabilities") or {}).get("vision"):
+            caps.append("vision")
+        kinds = set(self._gen_models.values())
+        if "image" in kinds:
+            caps.append("image")
+        if any("edit" in mid or "cutout" in mid for mid in self._gen_models):
+            caps.append("image_edit")
+        if "video" in kinds:
+            caps.append("video")
+        return caps
+
+    def _residency_telemetry(self, mode: str, llm: bool, comfy: bool,
+                             comfy_args: str) -> dict:
+        snap_fn = getattr(self._orchestrator, "residency_snapshot", None)
+        if callable(snap_fn):
+            try:
+                snap = snap_fn()
+                if isinstance(snap, dict):
+                    out = dict(snap)
+                    out.setdefault("active_lane", mode)
+                    out.setdefault("machine_vram_gb", float(self.config.machine_vram_gb))
+                    out.setdefault("comfy_args", comfy_args)
+                    return out
+            except Exception:
+                pass
+        resident: list[str] = []
+        booked_now_gb = 0.0
+        chat_id = self.config.llm_canonical_id or CHAT_MODEL_ID
+        if llm:
+            resident.append(chat_id)
+            booked_now_gb += float(self.config.chat_booked_gb)
+        if comfy:
+            resident.append("comfyui")
+        return {
+            "active_lane": mode,
+            "resident": resident,
+            "booked_now_gb": round(booked_now_gb, 2),
+            "machine_vram_gb": float(self.config.machine_vram_gb),
+            "comfy_args": comfy_args,
+        }
+
+    def health(self) -> dict:
+        """Lane readiness + rich facade telemetry, fail-soft.
+
+        Preserves existing ``llm``, ``comfy``, ``mode``, ``comfy_args``, ``ok``
+        keys and attaches the ``facade`` telemetry block.
         """
         llm = bool(self._probe("llm", False))
         comfy = bool(self._probe("comfy", False))
-        mode = self._probe("mode", "unknown")
+        if "mode" in self._probes:
+            probed_mode = self._probe("mode", None)
+            mode = str(probed_mode) if probed_mode else None
+        else:
+            mode = None
+        if not mode:
+            if llm and comfy:
+                mode = "both"
+            elif llm:
+                mode = "chat"
+            elif comfy:
+                mode = "gen"
+            else:
+                mode = "idle"
+
+        args_path = str(self.config.comfy_args_file or "")
+        if args_path and not Path(args_path).exists():
+            comfy_args = "missing"
+        else:
+            comfy_args = comfy_args_state(args_path)
+
+        try:
+            from . import __version__ as pkg_version
+        except Exception:
+            pkg_version = "2.1.0"
+
+        facade_info = {
+            "identity": "model-forge-facade",
+            "version": str(pkg_version or "2.1.0"),
+            "chat_engine": self.config.chat_engine or _CHAT_ENGINE,
+            "chat_model": self.config.llm_canonical_id or CHAT_MODEL_ID,
+            "gen_engine": _GEN_ENGINE,
+            "capabilities": self._facade_capabilities(),
+            "hardware": self._get_hardware(),
+            "residency": self._residency_telemetry(mode, llm, comfy, comfy_args),
+            "warnings": {
+                "reasoning_truncated_count": self._reasoning_truncated_count,
+                "last_warning": self._last_warning,
+            },
+        }
         return {"llm": llm, "comfy": comfy, "mode": mode,
-                "comfy_args": comfy_args_state(self.config.comfy_args_file),
-                "ok": llm}
+                "comfy_args": comfy_args, "ok": llm,
+                "facade": facade_info}
 
     # -- chat passthrough ----------------------------------------------------
 
@@ -759,6 +1000,10 @@ class FacadeService:
             self._sleep(GEN_WAIT_POLL_S)
         return True
 
+    def last_response_headers(self) -> dict[str, str]:
+        """Per-thread extra HTTP headers recorded by the most recent chat call."""
+        return dict(getattr(self._thread_local, "response_headers", None) or {})
+
     def handle_chat(self, raw: bytes) -> tuple[int, bytes]:
         """Alias-canonicalize, run prepare_llm parity, forward verbatim.
 
@@ -782,6 +1027,8 @@ class FacadeService:
         (tests) keeps its wave-1 behavior: it decides admission and no
         orchestrator claim/wait runs.
         """
+        resp_headers: dict[str, str] = {}
+        self._thread_local.response_headers = resp_headers
         try:
             body = json.loads(raw or b"{}")
         except Exception as e:
@@ -798,6 +1045,14 @@ class FacadeService:
         if canonical != model_id:
             body["model"] = canonical
             model_id = canonical
+
+        # P2.2: Strata reasoning-token max_tokens floor
+        min_mt = int(self.config.min_reasoning_max_tokens or 0)
+        if min_mt > 0:
+            req_mt = body.get("max_tokens")
+            if isinstance(req_mt, int) and not isinstance(req_mt, bool) and 0 < req_mt < min_mt:
+                body["max_tokens"] = min_mt
+                resp_headers["X-Model-Forge-Adjusted-Max-Tokens"] = str(min_mt)
 
         # Admission seam: refuse BEFORE touching the upstream. Fail-closed.
         ok, reason, token = self._chat_admit(model_id)
@@ -839,7 +1094,39 @@ class FacadeService:
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
             status, text = self._upstream(out_raw, headers)
-            return int(status), text if isinstance(text, bytes) else str(text).encode()
+            resp_bytes = text if isinstance(text, bytes) else str(text).encode()
+            # P2.2: detect reasoning-exhausted-max-tokens on non-streaming 200 JSON
+            if int(status) == 200 and not body.get("stream"):
+                try:
+                    parsed = json.loads(resp_bytes)
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict) and isinstance(parsed.get("choices"), list):
+                    for ch in parsed["choices"]:
+                        if not isinstance(ch, dict):
+                            continue
+                        if ch.get("finish_reason") != "length":
+                            continue
+                        msg = ch.get("message") or {}
+                        if not isinstance(msg, dict):
+                            continue
+                        content = str(msg.get("content") or "").strip()
+                        reasoning = str(
+                            msg.get("reasoning_content")
+                            or msg.get("reasoning")
+                            or ""
+                        ).strip()
+                        if not content and reasoning:
+                            self._reasoning_truncated_count += 1
+                            self._last_warning = "reasoning-exhausted-max-tokens"
+                            resp_headers["X-Model-Forge-Warning"] = "reasoning-exhausted-max-tokens"
+                            logger.warning(
+                                "chat completion for %s exhausted max_tokens during reasoning "
+                                "(empty content, finish_reason=length)",
+                                model_id,
+                            )
+                            break
+            return int(status), resp_bytes
         finally:
             # 5. Release the chat scope WITHOUT restoring prior residency
             # (restore=False): the lane the waiter just woke stays UP until a
@@ -1158,33 +1445,42 @@ class FacadeService:
                            f"stopping the gen lane failed: "
                            f"{res.get('reason', 'no reason given')}")}
 
+    def _resolve_comfy_args(self, workflow_id: str, kind: str) -> str:
+        """Precedence for per-workflow ComfyUI args:
+        1. ``config.gen_args_by_workflow`` (bare ``workflow_id`` or ``gen/<workflow_id>``)
+        2. ``WorkflowCfg.comfy_args`` if not ``None``
+        3. ``GEN_ARGS_BY_WORKLOAD.get(kind, "")``
+        """
+        overrides = self.config.gen_args_by_workflow or {}
+        if workflow_id in overrides:
+            return str(overrides[workflow_id])
+        prefixed = f"gen/{workflow_id}"
+        if prefixed in overrides:
+            return str(overrides[prefixed])
+        wfs = self._workflows or (getattr(self._runner, "workflows", None) if self._runner else None)
+        if isinstance(wfs, dict):
+            wf_cfg = wfs.get(workflow_id)
+            wf_args = getattr(wf_cfg, "comfy_args", None) if wf_cfg is not None else None
+            if wf_args is not None:
+                return str(wf_args)
+        return comfy_args_for(kind)
+
     def prepare_gen(self, workflow_id: str, kind: str) -> dict:
         """prepare_gen (predecessor-broker parity): the pre-claim gen
         choreography, in order.
 
         1. **flip the ComfyUI args for this workload** (:func:`flip_comfy_args`)
-           — the args file must carry ``--novram`` for the h3 video lanes and
-           be EMPTY for the image lanes (see :data:`GEN_ARGS_BY_WORKLOAD`),
-           and the file is a RO bind mount inside the container, so the flip
-           is a host-side write.
+           — using per-workflow override precedence (config -> WorkflowCfg ->
+           ``GEN_ARGS_BY_WORKLOAD``).
         2. **restart the gen lane container** when the args changed under a
            running container — the write binds only at container start (see
            ``_prepare_gen_lanes``).
         3. **adopt a live LLM lane** so the claim below auto-stops it and the
            release auto-restores it (see ``_prepare_gen_lanes``).
-
-        Runs AFTER ``admit_gen`` (a refusal touches nothing — the LLM-waiter
-        rule) and BEFORE ``claim``, so the claim's plan is computed against
-        the post-flip args and the adopted residency. Every step is
-        fail-soft with an honest row; the rows are returned under
-        ``args``/``lane``/``adopt`` and ``ok`` is False only when a step
-        reported a real failure (currently: an args write failure or a lane
-        stop failure). Never raises — a prepare miss degrades to the
-        pre-flip behavior instead of sinking the job. ``workflow_id`` is
-        carried for the lane rows' provenance; the flip policy keys on the
-        workload ``kind`` alone.
         """
-        rows = {"args": flip_comfy_args(self.config.comfy_args_file, kind)}
+        desired = self._resolve_comfy_args(workflow_id, kind)
+        rows = {"args": flip_comfy_args(self.config.comfy_args_file, kind,
+                                        desired_args=desired)}
         rows.update(self._prepare_gen_lanes(workflow_id, rows["args"]))
         ok = bool(rows["args"].get("ok")) and bool(rows["lane"].get("ok"))
         return {"ok": ok, **rows,
@@ -1524,10 +1820,13 @@ def make_handler(service: FacadeService):
             pass
 
         def _send(self, status: int, body: bytes,
-                  content_type: str = "application/json") -> None:
+                  content_type: str = "application/json",
+                  extra_headers: dict[str, str] | None = None) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            for hk, hv in (extra_headers or {}).items():
+                self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(body)
 
@@ -1599,9 +1898,11 @@ def make_handler(service: FacadeService):
                 return  # already answered with 400/411
             raw = self.rfile.read(length) if length else b""
             content_type = self.headers.get("Content-Type", "") or ""
+            extra_headers: dict[str, str] | None = None
             try:
                 if path == "/v1/chat/completions":
                     status, body = service.handle_chat(raw)
+                    extra_headers = service.last_response_headers()
                 elif path == "/v1/images/generations":
                     status, body = service.handle_image_generations(raw)
                 elif path == "/v1/videos":
@@ -1617,7 +1918,7 @@ def make_handler(service: FacadeService):
                 self._send(500, _error_bytes(
                     f"internal facade error: {e}", "internal_error"))
                 return
-            self._send(status, body)
+            self._send(status, body, extra_headers=extra_headers)
 
     return FacadeHandler
 

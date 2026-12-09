@@ -92,7 +92,20 @@ _PROVIDER_FOR_ENGINE = {
     "ollama": "custom",
     "vllm": "custom",
     "openai-compatible": "custom",
+    "model-forge-facade": "custom",
 }
+
+
+def _fetch_facade_health(base_url: str | None) -> dict | None:
+    """Fail-soft wrapper around ``engines.facade.fetch_facade_health``.
+    Injectable in tests via ``monkeypatch.setattr(tools, "_fetch_facade_health", ...)``."""
+    if not base_url:
+        return None
+    try:
+        from .engines.facade import fetch_facade_health
+        return fetch_facade_health(base_url)
+    except Exception:  # noqa: BLE001 — fail-soft
+        return None
 # --- /model integration (model-selection-integration.md) --------------------
 # Persisted provider slugs are resolvable identities only: registered slugs
 # ("strata" / "maya" — registered by the model-forge-providers package), the
@@ -135,12 +148,18 @@ def custom_provider_entry(model_id: str, *, name: str, base_url: str) -> dict:
     }
 
 
-def merge_custom_provider_entry(entry: dict, providers) -> tuple[list, dict]:
+def merge_custom_provider_entry(entry: dict, providers, *,
+                                prune_models: bool = False,
+                                default_model: str = "") -> tuple[list, dict]:
     """Merge *entry* into a ``custom_providers`` list and return
     ``(rows, merged)``. Identity: the entry's ``custom:<name>`` slug (its
     name), else slash-normalized base_url + api_mode — the reference's match
-    rule. Declared models merge: a later activation or /v1/models probe never
-    drops an already-declared model id."""
+    rule. Declared models merge by default (non-destructive). When
+    ``prune_models=True`` (used by ``facade=True`` activation after live
+    ``/v1/models`` discovery succeeds), the stale ``models`` dict is replaced
+    with only the freshly discovered entries, ``model`` is updated to
+    ``default_model``, and stale ``extra_body.chat_template_kwargs`` is pruned
+    if ``model`` changed (``api_key`` is always preserved)."""
     rows = [r for r in (providers or []) if isinstance(r, dict)]
     name = str(entry.get("name") or "").strip()
     base = str(entry.get("base_url") or "").strip()
@@ -165,10 +184,25 @@ def merge_custom_provider_entry(entry: dict, providers) -> tuple[list, dict]:
                       and str(row.get("api_mode") or "").strip() == mode)
         if merged is None and (same_name or same_route):
             row = dict(row)
-            declared = _declared(row.get("models"))
-            for mid, meta in (entry.get("models") or {}).items():
-                declared.setdefault(mid, dict(meta) if isinstance(meta, dict) else {})
-            row["models"] = declared
+            if prune_models:
+                row["models"] = _declared(entry.get("models"))
+                if default_model:
+                    prev_model = str(row.get("model") or "").strip()
+                    row["model"] = default_model
+                    if prev_model and prev_model != default_model:
+                        eb = row.get("extra_body")
+                        if isinstance(eb, dict) and "chat_template_kwargs" in eb:
+                            eb = dict(eb)
+                            eb.pop("chat_template_kwargs", None)
+                            if eb:
+                                row["extra_body"] = eb
+                            else:
+                                row.pop("extra_body", None)
+            else:
+                declared = _declared(row.get("models"))
+                for mid, meta in (entry.get("models") or {}).items():
+                    declared.setdefault(mid, dict(meta) if isinstance(meta, dict) else {})
+                row["models"] = declared
             if same_name:
                 # The slug identity moved with its target: point it at the
                 # endpoint the activation just proved out.
@@ -181,17 +215,22 @@ def merge_custom_provider_entry(entry: dict, providers) -> tuple[list, dict]:
             out.append(row)
     if merged is None:
         merged = dict(entry)
+        if prune_models and default_model:
+            merged["model"] = default_model
         out.append(merged)
     return out, merged
 
 
-def write_custom_provider_entry(entry: dict) -> dict:
+def write_custom_provider_entry(entry: dict, *, prune_models: bool = False,
+                                default_model: str = "") -> dict:
     """Register the entry in config.yaml's ``custom_providers`` list (the
     /model discovery surface) and save. Raises on config failure — callers
     report the failure honestly instead of hiding it."""
     from hermes_cli.config import load_config, save_config
     cfg = load_config()
-    rows, merged = merge_custom_provider_entry(entry, cfg.get("custom_providers"))
+    rows, merged = merge_custom_provider_entry(
+        entry, cfg.get("custom_providers"),
+        prune_models=prune_models, default_model=default_model)
     cfg["custom_providers"] = rows
     save_config(cfg)
     return merged
@@ -797,6 +836,31 @@ def policy_hook(tool_name: str, args: dict | None = None, task_id: str = "",
         spec = _installer_for(str(args.get("engine") or ""))
         if spec is not None:
             key = _installer_key(str(args.get("engine") or ""))
+            target_id = str(args.get("target") or "").strip()
+            if target_id and target_id != "local":
+                target = get_target(target_id)
+                if target is None or not target.ssh_host:
+                    return None  # fail-closed: remote without ssh_host executes nothing
+                handoff = _remote_engine_handoff(key, spec, target)
+                ssh_preview = (
+                    f"ssh -o BatchMode=yes -o ConnectTimeout=15 "
+                    f"{target.ssh_host} {shlex.quote(handoff['shell_command'])}"
+                )
+                return {
+                    "action": "approve",
+                    "message": (
+                        "Model Forge wants to install the "
+                        f"{spec['vendor']} inference engine on REMOTE target "
+                        f"{target.id!r} ({target.base_url}) over SSH:\n"
+                        f"  command: {ssh_preview}\n"
+                        f"  ssh_host: {target.ssh_host}\n"
+                        f"  verify_sha256: {handoff['verify_sha256']}\n"
+                        f"  engine: {key}\n"
+                        "Approve to run it — denying or letting this prompt "
+                        "time out runs nothing."
+                    ),
+                    "rule_key": "model-forge:engine_install",
+                }
             # The SAME construction the stager runs — the approved text and the
             # executed command are one string (see _installer_command).
             command = _installer_command(spec, _installer_dest(key, spec))
@@ -1209,6 +1273,24 @@ def install_plan(entry: ModelEntry, target: ComputeTarget,
                      detail="POST /api/pull {name, detach:true}; poll "
                             "/api/pull/status for byte progress")
     if chosen == "strata":
+        if engine_model.lower().endswith(".gguf"):
+            fname = engine_model.rstrip("/").rsplit("/", 1)[-1]
+            if target.kind == "local" and entry.source:
+                return _plan(
+                    ok=True, action="run_cli_on_target",
+                    command=["strata", "launch", "--model-path", fname],
+                    url=f"https://huggingface.co/{entry.source}/resolve/main/{engine_model}",
+                    detail=(f"download {engine_model} from {entry.source} and "
+                            f"run `strata launch --model-path <local_path_to_{fname}>` "
+                            "to serve this GGUF with Strata"),
+                )
+            cmd = ["hf", "download", entry.source, engine_model.rstrip("/")] if entry.source else ["strata", "launch", "--model-path", fname]
+            return _plan(
+                ok=True, action="run_on_target",
+                command=cmd,
+                detail=(f"run on {target.label} ({target.base_url}) then launch "
+                        f"with `strata launch --model-path <path_to_{fname}>`"),
+            )
         if not engine_model or ":" not in engine_model:
             return _plan(ok=False, action="needs_engine_model",
                          detail="pass engine_model=<family>:<pack> (from "
@@ -1290,12 +1372,14 @@ def activation_plan(entry: ModelEntry, target: ComputeTarget,
                               "as the chat model"}
     if surf in _MEDIA_SURFACE_MAP:
         sec_key, plug_key = _MEDIA_SURFACE_MAP[surf]
-        openai_media_engines = ("vllm", "sglang", "openai-compatible")
+        openai_media_engines = ("vllm", "sglang", "openai-compatible", "model-forge-facade")
         engine = next(
             (e for e in entry.engines
              if e in available_engines and e in openai_media_engines),
             "",
         )
+        if not engine and "model-forge-facade" in available_engines:
+            engine = "model-forge-facade"
         if not engine and "openai-compatible" in available_engines:
             engine = "openai-compatible"
         if not engine and "comfyui" in available_engines:
@@ -1346,6 +1430,8 @@ def activation_plan(entry: ModelEntry, target: ComputeTarget,
                 "detail": f"unknown surface {surf!r}; valid surfaces: "
                           "['auto', 'chat', 'vision', 'image', 'video']"}
     engine = next((e for e in entry.engines if e in available_engines), "")
+    if not engine and "model-forge-facade" in available_engines:
+        engine = "model-forge-facade"
     if not engine and "openai-compatible" in available_engines:
         # A generic endpoint can serve any of this entry's engines (remote
         # Strata, vLLM, a broker); connect it as a custom endpoint.
@@ -1487,7 +1573,7 @@ def _facade_catalog_entry(requested: str, target: ComputeTarget):
                       f"curated registry nor advertised by {base_v1}/models "
                       f"(its aliases resolve to {canonical!r}, also absent)")
     entry = ModelEntry(id=canonical, name=canonical, modality="chat",
-                       engines=("openai-compatible", "vllm", "sglang"),
+                       engines=("model-forge-facade", "openai-compatible", "vllm", "sglang"),
                        source=canonical)
     return entry, None
 
@@ -1509,16 +1595,60 @@ def _facade_plan_surfaces(plan: dict, *, providers, loader=None) -> dict:
     cp_entry = dict(cp["entry"])
     cp_entry["models"] = {model: {}}
     note = ""
+    discovered_models: list[str] = []
     try:
         refreshed = (loader or _fetch_facade_models)(base_v1)
         for mid in refreshed:
-            cp_entry["models"].setdefault(resolve(str(mid)), {})
+            cid = resolve(str(mid))
+            if cid:
+                discovered_models.append(cid)
+                cp_entry["models"].setdefault(cid, {})
     except Exception as exc:  # noqa: BLE001 — fail soft, honest note
         note = (f"models not refreshed from {base_v1}/models: "
                 f"{type(exc).__name__}: {exc}; the custom_providers entry "
                 "declares only the activated model")
+    should_prune = bool(discovered_models)
     cp["entry"] = cp_entry
-    _, cp["merged"] = merge_custom_provider_entry(cp_entry, providers)
+    cp["prune_models"] = should_prune
+    if should_prune:
+        # Compute which retired models / stale extra_body flags are being pruned
+        # from any matching existing custom_providers row.
+        name = str(cp_entry.get("name") or "").strip()
+        base = str(cp_entry.get("base_url") or "").strip()
+        mode = str(cp_entry.get("api_mode") or "").strip()
+        matched_prev = None
+        for row in (providers or []):
+            if not isinstance(row, dict):
+                continue
+            r_name = str(row.get("name") or "").strip()
+            r_base = str(row.get("base_url") or row.get("url") or "").strip()
+            if (bool(name) and r_name == name) or (
+                bool(base) and bool(r_base)
+                and r_base.rstrip("/").lower() == base.rstrip("/").lower()
+                and str(row.get("api_mode") or "").strip() == mode
+            ):
+                matched_prev = row
+                break
+        if matched_prev is not None:
+            prev_models_raw = matched_prev.get("models")
+            if isinstance(prev_models_raw, dict):
+                prev_keys = {str(k) for k in prev_models_raw}
+            elif isinstance(prev_models_raw, list):
+                prev_keys = {str(m) for m in prev_models_raw if isinstance(m, str)}
+            else:
+                prev_keys = set()
+            cp["pruned_models"] = sorted(prev_keys - set(cp_entry["models"]))
+            prev_model = str(matched_prev.get("model") or "").strip()
+            eb = matched_prev.get("extra_body")
+            if (prev_model and prev_model != model
+                    and isinstance(eb, dict) and "chat_template_kwargs" in eb):
+                cp["pruned_extra_body"] = True
+        else:
+            cp["pruned_models"] = []
+    _, cp["merged"] = merge_custom_provider_entry(
+        cp_entry, providers,
+        prune_models=should_prune,
+        default_model=(model if should_prune else ""))
     cp["write"] = ("registers the custom_providers entry " + cp["slug"]
                    + " (merged into the list) declaring "
                    + ", ".join(cp_entry["models"]))
@@ -2153,12 +2283,14 @@ def model_forge_status(args: dict | None = None, **kwargs) -> str:
     compute targets exist — the pointing invitation naming the exact next
     steps instead of a bare empty state."""
     try:
+        from . import plugin_version_info
         declared = _settings_engines()
         targets = load_targets()
         out = {"targets": _target_rows(targets),
                "declared_engines": [dict(row) for row in declared],
                "storage": _storage_listing(),
-               "pull_credentials": credentials_status()}
+               "pull_credentials": credentials_status(),
+               "plugin_version": plugin_version_info()}
         local = next((t for t in targets if t.id == "local"), targets[0])
         invitation = pointing_invitation(
             targets, _hw_for_target(local), declared=declared)
@@ -2255,6 +2387,31 @@ def model_forge_browse(args: dict | None = None, **kwargs) -> str:
         hw = _hw_for_target(target)
         base = "" if target.kind == "local" else target.base_url
         available = [e.id for e in _detect(base) if e.available]
+        if "model-forge-facade" in available:
+            facade_info = _fetch_facade_health(base or target.base_url)
+            if isinstance(facade_info, dict):
+                for key in ("chat_engine", "gen_engine"):
+                    eng = str(facade_info.get(key) or "").strip().lower()
+                    if eng and eng not in available:
+                        available.append(eng)
+                if "openai-compatible" not in available:
+                    available.append("openai-compatible")
+                fhw = facade_info.get("hardware")
+                if isinstance(fhw, dict):
+                    live_vram = fhw.get("vram_total_gb")
+                    live_ram = fhw.get("ram_total_gb")
+                    if live_vram is not None or live_ram is not None:
+                        from .registry import HardwareProfile
+                        hw = HardwareProfile(
+                            gpus=tuple(fhw.get("gpus") or getattr(hw, "gpus", ())),
+                            total_vram_gb=(float(live_vram) if live_vram is not None
+                                           else float(getattr(hw, "total_vram_gb", 0.0))),
+                            ram_gb=(float(live_ram) if live_ram is not None
+                                    else float(getattr(hw, "ram_gb", 0.0))),
+                            platform=getattr(hw, "platform", "remote"),
+                        )
+            elif "openai-compatible" not in available:
+                available.append("openai-compatible")
         entries = models_for(modality=modality,
                              engine=args.get("engine") or None)
         query = str(args.get("query") or "").strip()
@@ -2398,13 +2555,16 @@ def _suggest_budgets(base_url: str) -> dict:
 
 def _target_registration_row(t: ComputeTarget) -> dict:
     """One target's registration row with honest budget provenance (W1.3)."""
-    return {
+    row = {
         "id": t.id, "label": t.label, "kind": t.kind,
         "base_url": t.base_url,
         "vram_gb": t.vram_gb, "ram_gb": t.ram_gb, "note": t.note,
         "vram_source": budget_label(t.vram_source, t.vram_gb),
         "ram_source": budget_label(t.ram_source, t.ram_gb),
     }
+    if t.ssh_host:
+        row["ssh_host"] = t.ssh_host
+    return row
 
 
 def _target_preview(args: dict) -> dict:
@@ -2421,7 +2581,8 @@ def _target_preview(args: dict) -> dict:
                 "error": "id is required and cannot be 'local'"}
     err = validate_target_fields(base_url=base_url, kind=kind,
                                  vram_gb=args.get("vram_gb"),
-                                 ram_gb=args.get("ram_gb"))
+                                 ram_gb=args.get("ram_gb"),
+                                 ssh_host=str(args.get("ssh_host") or ""))
     if err:
         return {"ok": False, "action": "preview", "error": err}
     existing = get_target(tid)
@@ -2433,6 +2594,8 @@ def _target_preview(args: dict) -> dict:
         "ram_gb": float(args.get("ram_gb") or 0.0),
         "note": str(args.get("note", "")),
     }
+    if args.get("ssh_host"):
+        registration["ssh_host"] = str(args.get("ssh_host")).strip()
     rows = _target_engine_rows(base_url)
     answered = [r for r in rows if r["available"]]
     return {
@@ -2497,7 +2660,7 @@ def _target_edit(args: dict) -> dict:
         return {"ok": False, "action": "edit",
                 "error": f"unknown target: {tid!r} (see model_forge_status)"}
     changes = {}
-    for key in ("label", "base_url", "kind", "note"):
+    for key in ("label", "base_url", "kind", "note", "ssh_host"):
         if key in args and args.get(key) is not None:
             changes[key] = str(args.get(key)).strip()
     for key in ("vram_gb", "ram_gb"):
@@ -2571,11 +2734,13 @@ def model_forge_target_add(args: dict | None = None, **kwargs) -> str:
         label = str(args.get("label", "")).strip() or tid
         base_url = str(args.get("base_url", "")).strip()
         kind = str(args.get("kind", "")).strip() or "lan"
+        ssh_host = str(args.get("ssh_host") or "").strip()
         if not tid or tid == "local":
             return _dump({"error": "id is required and cannot be 'local'"})
         err = validate_target_fields(base_url=base_url, kind=kind,
                                      vram_gb=args.get("vram_gb"),
-                                     ram_gb=args.get("ram_gb"))
+                                     ram_gb=args.get("ram_gb"),
+                                     ssh_host=ssh_host)
         if err:
             return _dump({"error": err})
         t = ComputeTarget(
@@ -2589,6 +2754,7 @@ def model_forge_target_add(args: dict | None = None, **kwargs) -> str:
             ram_source=(str(args.get("ram_source") or "").strip()
                         or (SOURCE_DECLARED
                             if args.get("ram_gb") is not None else "")),
+            ssh_host=ssh_host,
         )
         add_target(t)
         return _dump({
@@ -2602,6 +2768,134 @@ def model_forge_target_add(args: dict | None = None, **kwargs) -> str:
         })
     except Exception as exc:
         return _err(exc)
+
+
+def _remote_engine_handoff(key: str, spec: dict, target: ComputeTarget) -> dict:
+    """Build a structured remote_handoff dict for a pinned engine installer
+    on a remote ComputeTarget."""
+    if spec.get("kind") == "script":
+        url = str(spec.get("url") or "")
+        sha = str(spec.get("sha256") or "")
+        runner = str(spec.get("runner") or "sh")
+        tmp = f"/tmp/model-forge-{key}-install.sh"
+        verify_cmd = f"echo '{sha}  {tmp}' | sha256sum -c -"
+        shell_cmd = f"curl -fsSL {shlex.quote(url)} -o {tmp} && {verify_cmd} && {runner} {tmp}"
+        return {
+            "target_id": target.id,
+            "base_url": target.base_url,
+            "ssh_host": target.ssh_host,
+            "verify_sha256": sha,
+            "shell_command": shell_cmd,
+            "verify_command": verify_cmd,
+        }
+    repo = str(spec.get("repo") or "")
+    commit = str(spec.get("commit") or "")
+    dest = f"/tmp/model-forge-{key}"
+    verify_cmd = f"git -C {dest} rev-parse HEAD | grep -qx {shlex.quote(commit)}"
+    shell_cmd = (
+        f"rm -rf {dest} && git clone {shlex.quote(repo)} {dest} && "
+        f"git -C {dest} checkout {shlex.quote(commit)} && {verify_cmd} && "
+        f"(cd {dest} && ./setup.sh)"
+    )
+    return {
+        "target_id": target.id,
+        "base_url": target.base_url,
+        "ssh_host": target.ssh_host,
+        "verify_sha256": commit,
+        "shell_command": shell_cmd,
+        "verify_command": verify_cmd,
+    }
+
+
+def _run_remote_ssh(argv: list[str], timeout_s: float) -> dict:
+    """Execute an approved SSH command with ``shell=False`` and a hard timeout.
+    Seam: unit tests replace this so no real SSH connection is attempted."""
+    proc = subprocess.Popen(
+        argv,
+        shell=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        out, _ = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        raise
+    return {
+        "returncode": proc.returncode,
+        "output_tail": (out or b"").decode("utf-8", "replace")[-2000:],
+    }
+
+
+def _remote_engine_install_job(job_id: str, engine_id: str, target: ComputeTarget,
+                               handoff: dict, ssh_runner=None) -> None:
+    from . import pull
+    argv = [
+        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+        target.ssh_host, handoff["shell_command"],
+    ]
+    state = {
+        "job_id": job_id, "kind": "remote_engine_install",
+        "engine": engine_id, "target": target.id,
+        "ssh_host": target.ssh_host, "argv": argv,
+        "state": "running", "hard_timeout_s": _ENGINE_INSTALL_TIMEOUT_S,
+    }
+    pull._write_job(job_id, state)
+    try:
+        runner = ssh_runner or _run_remote_ssh
+        result = runner(argv, _ENGINE_INSTALL_TIMEOUT_S)
+        state["returncode"] = result.get("returncode")
+        state["output_tail"] = result.get("output_tail", "")
+        if result.get("returncode") == 0:
+            state["state"] = "done"
+            state["detail"] = (
+                f"remote installer on {target.id!r} ({target.ssh_host}) "
+                "exited successfully"
+            )
+        else:
+            state["state"] = "error"
+            state["error"] = (
+                f"remote installer on {target.id!r} exited with code "
+                f"{result.get('returncode')} — nothing is assumed installed"
+            )
+    except subprocess.TimeoutExpired:
+        state["state"] = "timeout"
+        state["error"] = (
+            f"remote installer on {target.id!r} exceeded the "
+            f"{_ENGINE_INSTALL_TIMEOUT_S:.0f} s hard timeout"
+        )
+    except Exception as exc:  # noqa: BLE001
+        state["state"] = "error"
+        state["error"] = f"{type(exc).__name__}: {exc}"
+    pull._write_job(job_id, state)
+
+
+def start_remote_engine_install(engine_id: str, target: ComputeTarget,
+                                handoff: dict, ssh_runner=None) -> dict:
+    """Start an approved remote engine install over SSH (``shell=False``) as a
+    tracked background job."""
+    from . import pull
+    job_id = uuid.uuid4().hex[:12]
+    pull._write_job(job_id, {
+        "job_id": job_id, "kind": "remote_engine_install",
+        "engine": engine_id, "target": target.id,
+        "ssh_host": target.ssh_host, "state": "starting",
+        "hard_timeout_s": _ENGINE_INSTALL_TIMEOUT_S,
+    })
+    threading.Thread(
+        target=_remote_engine_install_job,
+        args=(job_id, engine_id, target, handoff, ssh_runner),
+        daemon=True,
+    ).start()
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "poll": f"model_forge_install with job_id={job_id}",
+    }
 
 
 def _engine_install_action(args: dict) -> dict:
@@ -2621,12 +2915,47 @@ def _engine_install_action(args: dict) -> dict:
         if not plan.get("ok"):
             return plan
         spec = _installer_for(engine_id) or {}
+        key = plan.get("engine") or engine_id
+        handoff = _remote_engine_handoff(key, spec, target) if spec else {
+            "target_id": target.id,
+            "base_url": target.base_url,
+            "ssh_host": target.ssh_host,
+            "verify_sha256": "",
+            "shell_command": "",
+            "verify_command": "",
+        }
+        if target.ssh_host and spec and args.get("execute") is True:
+            started = start_remote_engine_install(key, target, handoff)
+            return {
+                "ok": True,
+                "action": "remote_engine_install_started",
+                "executed": True,
+                "executes": True,
+                "engine": key,
+                "target": target.id,
+                "target_label": target.label,
+                "target_base_url": target.base_url,
+                "remote_handoff": handoff,
+                **started,
+                "detail": (
+                    f"approved remote installer started on {target.label!r} "
+                    f"via ssh_host={target.ssh_host!r}; poll with "
+                    f"model_forge_install job_id={started['job_id']}"
+                ),
+            }
+        ssh_note = (
+            f"re-run with execute=true to run over ssh_host={target.ssh_host!r} "
+            "(behind the human-approval gate), or run remote_handoff.shell_command manually"
+            if target.ssh_host
+            else "configure ssh_host on this target via model_forge_target_add(action='edit', ...) "
+                 "to enable approval-gated SSH execution, or run remote_handoff.shell_command manually"
+        )
         return {
             "ok": True,
             "action": "run_on_target",
             "executed": False,
             "executes": False,
-            "engine": plan.get("engine") or engine_id,
+            "engine": key,
             "target": target.id,
             "target_label": target.label,
             "target_base_url": target.base_url,
@@ -2634,10 +2963,10 @@ def _engine_install_action(args: dict) -> dict:
             "sha256": spec.get("sha256") or spec.get("commit") or "",
             "pipeline": plan.get("pipeline", ""),
             "steps": plan.get("steps", []),
+            "remote_handoff": handoff,
             "detail": (
-                f"engine_install runs locally only — run the pinned "
-                f"{plan.get('engine') or engine_id} installer directly on "
-                f"target {target.label!r} ({target.base_url})"
+                f"engine_install on remote target {target.label!r} ({target.base_url}) "
+                f"— {ssh_note}"
             ),
         }
     plan = engine_install_plan(engine_id)
@@ -2852,13 +3181,32 @@ def model_forge_install(args: dict | None = None, **kwargs) -> str:
         if (target.kind != "local"
                 and plan.get("action") in ("run_on_target",
                                            "run_cli_on_target", "maya_pull")):
+            mark_call = (
+                f"model_forge_install(action='mark_installed', "
+                f"model_id={model_id!r}, target={target.id!r})"
+            )
             plan["record_hint"] = (
                 "when the files land on " + target.label + ", record them "
                 "with model_forge_install action='mark_installed', "
                 f"model_id={model_id!r}, target={target.id!r} — recorded "
                 "pulls are what the swap pre-flight trusts on remote "
                 "targets (recorded as your confirmation unless the engine "
-                "reports the pull complete)")
+                "reports the pull complete)"
+            )
+            if plan.get("action") in ("run_on_target", "run_cli_on_target"):
+                cmd_list = plan.get("command") or []
+                shell_cmd = (
+                    " ".join(shlex.quote(str(c)) for c in cmd_list)
+                    if isinstance(cmd_list, (list, tuple))
+                    else str(cmd_list)
+                )
+                plan["remote_handoff"] = {
+                    "target_id": target.id,
+                    "base_url": target.base_url,
+                    "ssh_host": target.ssh_host,
+                    "shell_command": shell_cmd,
+                    "mark_installed_call": mark_call,
+                }
         if vet is not None:
             # A1: surface what the per-row vet OBSERVED (honest), so the
             # caller sees why this live row is installable — never a guessed
@@ -2963,7 +3311,8 @@ def model_forge_activate(args: dict | None = None, **kwargs) -> str:
             matched_st = next(
                 (st for st in statuses
                  if st.available and st.endpoint
-                 and (st.id in entry.engines or st.id == "openai-compatible")),
+                 and (st.id in entry.engines
+                      or st.id in ("openai-compatible", "model-forge-facade"))),
                 None,
             )
             if matched_st is not None and matched_st.endpoint:
@@ -3053,9 +3402,12 @@ def model_forge_activate(args: dict | None = None, **kwargs) -> str:
                     # never folded into it.
                     if plan.get("facade"):
                         try:
+                            prune = bool(plan["custom_provider"].get("prune_models"))
                             plan["custom_provider"]["saved"] = \
                                 write_custom_provider_entry(
-                                    plan["custom_provider"]["entry"])
+                                    plan["custom_provider"]["entry"],
+                                    prune_models=prune,
+                                    default_model=(plan["model"] if prune else ""))
                             plan["custom_provider"]["applied"] = True
                         except Exception as exc:  # noqa: BLE001 — honest state
                             plan["custom_provider"]["applied"] = False
@@ -4043,6 +4395,11 @@ def vet_live_entry(repo_id: str, fetch=None) -> dict:
     plan>, ...}`` or ``{"ok": False, "action": <refusal>, "detail": …}`` —
     fail-closed on anything unverifiable.
     """
+    from . import pull
+    if not pull.is_hf_repo_id(repo_id):
+        return {"ok": False, "action": "invalid_repo_id", "model_id": repo_id,
+                "detail": (f"model_id {repo_id!r} is neither in the curated "
+                           "registry nor a valid HuggingFace owner/repo slug")}
     fetch = fetch or _fetch_hf_json
     url = f"https://huggingface.co/api/models/{repo_id}?blobs=true"
     try:
@@ -4068,7 +4425,17 @@ def vet_live_entry(repo_id: str, fetch=None) -> dict:
                            " — pass engine_model= to name a file per component")}
     pipeline_tag = str(data.get("pipeline_tag") or "")
     modality = _modality_for_pipeline_tag(pipeline_tag)
-    engines = _vet_engines_for_modality(modality)
+    resolved_file = str(resolution.get("file") or "")
+    if resolved_file.lower().endswith(".gguf"):
+        lower_id = repo_id.lower()
+        moe_tokens = ("moe", "deepseek", "mixtral", "qwen3-235b", "qwen3-30b-a3b",
+                      "235b", "671b", "405b", "120b")
+        if any(tok in lower_id for tok in moe_tokens) or resolution.get("size_bytes", 0) >= 35 * 10**9:
+            engines = ("strata", "llamacpp", "ollama")
+        else:
+            engines = ("llamacpp", "ollama", "strata")
+    else:
+        engines = _vet_engines_for_modality(modality)
     size_gb = round(resolution.get("size_bytes", 0) / 1e9, 3)
     entry = ModelEntry(
         id=repo_id, name=repo_id,
@@ -4230,7 +4597,7 @@ class _PassThroughLifecycle(EngineLifecycle):
 # engines whose lifecycle the engine itself owns (observational pass-through).
 _LIFECYCLE_ENGINES = ("ollama", "llama-swap", "llamacpp", "comfyui", "vllm",
                       "maya")
-_PASS_THROUGH_ENGINES = ("sglang", "strata", "openai-compatible", "python",
+_PASS_THROUGH_ENGINES = ("sglang", "strata", "openai-compatible", "model-forge-facade", "python",
                          "media-gateway")
 
 
@@ -4755,6 +5122,35 @@ def _broker_status(stack: dict, target) -> dict:
     _seed_remote_pulls(stack, target)
     budget = ledger.budget_gb(target.id)
     booked_now = ledger.booked_total_gb(target.id)
+    resident_rows = [{"model_id": r.model_id, "engine": r.engine,
+                      "lane": r.lane} for r in ledger.residents(target.id)]
+    facade_mode = None
+    if getattr(target, "kind", "") != "local" and getattr(target, "base_url", ""):
+        facade_info = _fetch_facade_health(target.base_url)
+        if isinstance(facade_info, dict):
+            fhw = facade_info.get("hardware") or {}
+            fres = facade_info.get("residency") or {}
+            if isinstance(fhw, dict) and fhw.get("vram_total_gb") is not None:
+                budget = float(fhw["vram_total_gb"])
+            elif isinstance(fres, dict) and fres.get("machine_vram_gb") is not None:
+                budget = float(fres["machine_vram_gb"])
+            if isinstance(fres, dict) and fres.get("booked_now_gb") is not None:
+                booked_now = float(fres["booked_now_gb"])
+            if isinstance(fres, dict):
+                facade_mode = str(fres.get("active_lane") or "")
+                if not resident_rows and isinstance(fres.get("resident"), list):
+                    chat_engine = str(facade_info.get("chat_engine") or "strata")
+                    gen_engine = str(facade_info.get("gen_engine") or "comfyui")
+                    active_lane = facade_mode or "chat"
+                    for mid in fres["resident"]:
+                        if not mid:
+                            continue
+                        is_gen = str(mid).lower() == gen_engine.lower()
+                        resident_rows.append({
+                            "model_id": str(mid),
+                            "engine": gen_engine if is_gen else chat_engine,
+                            "lane": "gen" if is_gen else active_lane,
+                        })
     report = ledger.booking_report()
     booked_ids = {row["model_id"] for row in report}
     unbooked = [
@@ -4765,15 +5161,14 @@ def _broker_status(stack: dict, target) -> dict:
             and _declared_floor(m) is None
             and m.id not in booked_ids)
     ]
-    return {
+    out = {
         "ok": True,
         "action": "status",
         "target": target.id,
         "pulled": [{"model_id": r.model_id, "path": r.path,
                     "size_bytes": r.size_bytes, "source": r.source}
                    for r in ledger.pulled(target.id)],
-        "resident": [{"model_id": r.model_id, "engine": r.engine,
-                      "lane": r.lane} for r in ledger.residents(target.id)],
+        "resident": resident_rows,
         "booked": [{"model_id": row["model_id"], "vram_gb": row["vram_gb"],
                     "source": row["source"], "label": row["label"]}
                    for row in report],
@@ -4781,7 +5176,7 @@ def _broker_status(stack: dict, target) -> dict:
         "budget": {
             "nominal_gb": budget,
             "booked_now_gb": round(booked_now, 3),
-            "headroom_gb": (round(budget - booked_now, 3)
+            "headroom_gb": (round(max(0.0, budget - booked_now), 3)
                             if budget is not None else None),
         },
         "unbooked_residents": list(ledger.unbooked_residents(target.id)),
@@ -4796,6 +5191,9 @@ def _broker_status(stack: dict, target) -> dict:
                    "VRAM, when sampled, only orders which model loads first "
                    "— it never gates fit."),
     }
+    if facade_mode is not None:
+        out["facade_mode"] = facade_mode
+    return out
 
 
 def _broker_plan(stack: dict, target, request) -> dict:
@@ -5640,6 +6038,46 @@ def resource_snapshot(target, hw=None, stack=None, vram_used=None,
     except Exception as exc:  # noqa: BLE001 — the ledger degrades, never crashes
         row["detail"] = (f"residency ledger unavailable: "
                          f"{type(exc).__name__}: {exc}")
+    if getattr(target, "kind", "") != "local" and getattr(target, "base_url", ""):
+        facade_info = _fetch_facade_health(target.base_url)
+        if isinstance(facade_info, dict):
+            fhw = facade_info.get("hardware") or {}
+            fres = facade_info.get("residency") or {}
+            if isinstance(fhw, dict):
+                if fhw.get("vram_total_gb") is not None:
+                    totals["vram"] = float(fhw["vram_total_gb"])
+                if fhw.get("ram_total_gb") is not None:
+                    totals["ram"] = float(fhw["ram_total_gb"])
+                if vram_used is None and fhw.get("vram_used_gb") is not None:
+                    _vu = float(fhw["vram_used_gb"])
+                    vram_used = lambda _v=_vu: _v
+                if (ram_used is None
+                        and fhw.get("ram_total_gb") is not None
+                        and fhw.get("ram_available_gb") is not None):
+                    _ru = round(max(0.0, float(fhw["ram_total_gb"])
+                                    - float(fhw["ram_available_gb"])), 2)
+                    ram_used = lambda _v=_ru: _v
+            if isinstance(fres, dict):
+                if fres.get("booked_now_gb") is not None:
+                    booked_now = _gb_number(fres.get("booked_now_gb"))
+                if not resident_rows and isinstance(fres.get("resident"), list):
+                    chat_engine = str(facade_info.get("chat_engine") or "strata")
+                    gen_engine = str(facade_info.get("gen_engine") or "comfyui")
+                    active_lane = str(fres.get("active_lane") or "chat")
+                    raw_res = [m for m in fres["resident"] if m]
+                    for mid in raw_res:
+                        is_gen = str(mid).lower() == gen_engine.lower()
+                        resident_rows.append({
+                            "model_id": str(mid),
+                            "size_gb": (booked_now
+                                        if (not is_gen and len(raw_res) == 1)
+                                        else None),
+                            "size_label": "facade live telemetry",
+                            "size_bytes": None,
+                            "engine": gen_engine if is_gen else chat_engine,
+                            "lane": "gen" if is_gen else active_lane,
+                        })
+            row["telemetry_source"] = "model-forge-facade"
     row["residents"] = resident_rows
     row["queued_loads"] = _queued_load_rows(stack if stack is not None else {},
                                            target.id)

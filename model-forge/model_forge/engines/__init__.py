@@ -19,15 +19,16 @@ import concurrent.futures
 from dataclasses import replace
 
 from .base import EngineStatus, root_url
-from . import (comfyui, exo, llamacpp, maya, openai_compat, sglang, strata,
-               vllm)
+from . import (comfyui, exo, facade, llamacpp, maya, openai_compat, sglang,
+               strata, vllm)
 
 __all__ = ["EngineStatus", "detect_engines"]
 
-_DETECTORS = (llamacpp.detect, strata.detect, maya.detect, comfyui.detect,
-              vllm.detect, sglang.detect, exo.detect, openai_compat.detect)
-_NAMED_IDS = ("llamacpp", "ollama", "strata", "maya", "comfyui", "vllm",
-              "sglang", "exo")
+_DETECTORS = (facade.detect, llamacpp.detect, strata.detect, maya.detect,
+              comfyui.detect, vllm.detect, sglang.detect, exo.detect,
+              openai_compat.detect)
+_NAMED_IDS = ("model-forge-facade", "llamacpp", "ollama", "strata", "maya",
+              "comfyui", "vllm", "sglang", "exo")
 
 
 def _safe_detect(detect, base_url: str) -> EngineStatus:

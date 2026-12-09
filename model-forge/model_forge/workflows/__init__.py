@@ -46,6 +46,14 @@ class WorkflowCfg:
     template: str
     output_kind: str
     param_map: dict
+    comfy_args: str | None = None
+    aliases: tuple[str, ...] = ()
+    template_path: str | None = None
+    default_width: int | None = None
+    default_height: int | None = None
+    default_length: int | None = None
+    fps: int | None = None
+    lane_id: str | None = None
 
 
 # The seven lanes as configured in the broker's config.yaml `workflows:` block,
@@ -233,5 +241,171 @@ def load_template_json(cfg: WorkflowCfg) -> dict:
     """Read a lane's template JSON (API format). Accepts either a
     ``{nodes: {...}}`` wrapper or a flat ``{node_id: node}`` map (the broker
     accepted both; the bundled templates are flat)."""
-    with open(cfg.template, encoding="utf-8") as fh:
+    target = cfg.template_path or cfg.template
+    with open(target, encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def load_template(wf: WorkflowCfg) -> dict:
+    """Read either a bundled package template or an external ``wf.template_path``."""
+    return load_template_json(wf)
+
+
+def _resolve_external_template(extra_dir: Path, tpl_name: str) -> str:
+    """Resolve ``tpl_name`` inside ``extra_dir``, rejecting path traversal."""
+    root = extra_dir.resolve()
+    candidate = (root / tpl_name).resolve()
+    if candidate != root and root not in candidate.parents:
+        raise ValueError(
+            f"workflow template path {tpl_name!r} escapes extra_dir {str(root)!r}"
+        )
+    return str(candidate)
+
+
+def _merge_param_map(base_map: dict, entry: dict) -> dict:
+    """Build a workflow param_map from an explicit ``param_map`` or shorthand
+    node/key fields in a manifest entry."""
+    pmap = dict(base_map)
+    if isinstance(entry.get("param_map"), dict):
+        pmap.update(entry["param_map"])
+    if entry.get("prompt_node"):
+        pmap["prompt"] = {
+            "node": str(entry["prompt_node"]),
+            "field": str(entry.get("prompt_key") or "prompt"),
+        }
+    if entry.get("seed_node"):
+        pmap["seed"] = {
+            "node": str(entry["seed_node"]),
+            "field": str(entry.get("seed_key") or "seed"),
+        }
+    if entry.get("size_node"):
+        snode = str(entry["size_node"])
+        pmap["width"] = {
+            "node": snode,
+            "field": str(entry.get("width_key") or "width"),
+        }
+        pmap["height"] = {
+            "node": snode,
+            "field": str(entry.get("height_key") or "height"),
+        }
+    if entry.get("length_node"):
+        pmap["length"] = {
+            "node": str(entry["length_node"]),
+            "field": str(entry.get("length_key") or "length"),
+        }
+    if entry.get("image_node"):
+        pmap["image"] = {
+            "node": str(entry["image_node"]),
+            "field": str(entry.get("image_key") or "image"),
+        }
+    return pmap
+
+
+def load_workflows(extra_dir: str = "",
+                   manifest_path: str = "") -> dict[str, WorkflowCfg]:
+    """Load bundled workflows merged with an optional external manifest.
+
+    Starts from a copy of bundled ``WORKFLOWS`` (resolved via
+    :func:`load_templates`). If ``manifest_path`` (or
+    ``Path(extra_dir) / "workflows.json"``) exists, parses JSON dict or list
+    entries:
+
+    * ``"disabled": true`` retires a bundled workflow id cleanly.
+    * Adding or overriding a workflow merges ``WorkflowCfg`` fields and
+      resolves ``template_file`` / ``template`` inside ``extra_dir``
+      (rejecting ``..`` path traversal escaping ``extra_dir``).
+    """
+    out = load_templates()
+    base_dir = Path(extra_dir) if extra_dir else None
+    mpath: Path | None = None
+    if manifest_path:
+        mpath = Path(manifest_path)
+    elif base_dir is not None:
+        mpath = base_dir / "workflows.json"
+
+    if mpath is None or not mpath.exists():
+        return out
+
+    raw = json.loads(mpath.read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        items = [(str(k), v) for k, v in raw.items() if isinstance(v, dict)]
+    elif isinstance(raw, list):
+        items = []
+        for entry in raw:
+            if isinstance(entry, dict):
+                wid = str(entry.get("workflow_id") or entry.get("id") or "").strip()
+                if wid:
+                    items.append((wid, entry))
+    else:
+        raise ValueError(
+            f"workflows manifest {str(mpath)!r} must be a JSON object or list"
+        )
+
+    resolve_root = base_dir if base_dir is not None else mpath.parent
+
+    for wid, entry in items:
+        if entry.get("disabled") is True:
+            out.pop(wid, None)
+            continue
+
+        prev = out.get(wid)
+        output_kind = str(
+            entry.get("output_kind")
+            or entry.get("kind")
+            or (prev.output_kind if prev else "image")
+        )
+        tpl_name = entry.get("template_file") or entry.get("template")
+        if tpl_name:
+            resolved_path = _resolve_external_template(resolve_root, str(tpl_name))
+            template = resolved_path
+            template_path: str | None = resolved_path
+        elif prev is not None:
+            template = prev.template
+            template_path = prev.template_path
+        else:
+            raise ValueError(
+                f"workflow {wid!r} in {str(mpath)!r} requires 'template_file' or 'template'"
+            )
+
+        pmap = _merge_param_map(prev.param_map if prev else {}, entry)
+        comfy_args = (
+            entry["comfy_args"]
+            if "comfy_args" in entry
+            else (prev.comfy_args if prev else None)
+        )
+        raw_aliases = entry.get("aliases")
+        if isinstance(raw_aliases, (list, tuple)):
+            aliases = tuple(str(a) for a in raw_aliases if a)
+        else:
+            aliases = prev.aliases if prev else ()
+
+        out[wid] = WorkflowCfg(
+            workflow_id=wid,
+            template=template,
+            output_kind=output_kind,
+            param_map=pmap,
+            comfy_args=comfy_args,
+            aliases=aliases,
+            template_path=template_path,
+            default_width=(
+                int(entry["default_width"]) if entry.get("default_width") is not None
+                else (prev.default_width if prev else None)
+            ),
+            default_height=(
+                int(entry["default_height"]) if entry.get("default_height") is not None
+                else (prev.default_height if prev else None)
+            ),
+            default_length=(
+                int(entry["default_length"]) if entry.get("default_length") is not None
+                else (prev.default_length if prev else None)
+            ),
+            fps=(
+                int(entry["fps"]) if entry.get("fps") is not None
+                else (prev.fps if prev else None)
+            ),
+            lane_id=(
+                str(entry["lane_id"]) if entry.get("lane_id") is not None
+                else (prev.lane_id if prev else None)
+            ),
+        )
+    return out
