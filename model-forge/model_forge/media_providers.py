@@ -33,12 +33,17 @@ from .workflows import load_templates
 # model_forge.workflows.load_templates() keys).
 _CATALOG_TO_LANE = {
     "qwen-image-2.1": "qwen-image-2.1",
+    "qwen-image-2.1-uncensored": "qwen-image-2.1-uncensored",
     "krea-2-turbo": "qwen-image-2.1",
     "qwen-image-2.1-edit": "qwen-image-2.1-edit",
     "flux-2-klein-4b": "qwen-image-2.1-edit",
+    "z-image-turbo": "z-image-turbo",
     "moss-image": "moss-image",
     "minimax-h3": "h3-t2v",
     "ltx-2.5": "h3-t2v",
+    "wan-2.2-rapid-aio": "wan22-t2v",
+    "wan22-t2v": "wan22-t2v",
+    "wan22-i2v": "wan22-i2v",
 }
 
 _EXT_TO_MIME = {

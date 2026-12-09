@@ -84,18 +84,18 @@ class ModelEntry:
         _validate_runtime(self.runtime, self.id)
 
 
-_RUNTIME_KINDS: tuple[str, ...] = ("process", "container")
+_RUNTIME_KINDS: tuple[str, ...] = ("process", "container", "systemd")
 
 
 def _validate_runtime(runtime, entry_id="?"):
     """Validate an entry's optional ``runtime`` dict, failing closed.
 
-    Shape: ``{"kind": "process" | "container", "name": str,
+    Shape: ``{"kind": "process" | "container" | "systemd", "name": str,
     "health_url": str, "boot_budget_s": number > 0, "gpu_count": int >= 1}``.
-    A container runtime must name the container and its health URL and carry
-    a positive cold-boot budget — the lifecycle cannot boot without them, so a
-    missing or malformed shape is refused HERE at parse with a clear error,
-    never patched with a guessed default. Used by ``ModelEntry.__post_init__``.
+    A container/systemd runtime must name the container/unit and its health URL
+    and carry a positive cold-boot budget — the lifecycle cannot boot without
+    them, so a missing or malformed shape is refused HERE at parse with a clear
+    error, never patched with a guessed default. Used by ``ModelEntry.__post_init__``.
     """
     if runtime is None:
         return
@@ -108,16 +108,16 @@ def _validate_runtime(runtime, entry_id="?"):
         raise ValueError(
             f"registry entry {entry_id!r}: runtime.kind must be one of "
             f"{_RUNTIME_KINDS}, got {kind!r}")
-    if kind == "container":
+    if kind in ("container", "systemd"):
         for key in ("name", "health_url"):
             value = runtime.get(key)
             if not (isinstance(value, str) and value.strip()):
                 raise ValueError(
-                    f"registry entry {entry_id!r}: runtime kind 'container' "
+                    f"registry entry {entry_id!r}: runtime kind {kind!r} "
                     f"requires a non-empty {key!r} (got {value!r})")
         if "boot_budget_s" not in runtime:
             raise ValueError(
-                f"registry entry {entry_id!r}: runtime kind 'container' "
+                f"registry entry {entry_id!r}: runtime kind {kind!r} "
                 f"requires a positive boot_budget_s (the cold-boot budget the "
                 f"caller passes — never guessed)")
     if "boot_budget_s" in runtime:
@@ -317,6 +317,56 @@ MODELS: tuple[ModelEntry, ...] = (
         status="known",
         note="i2v/t2v; 1024x576 @ 24fps fits 24 GB with --novram. "
              + COMFYUI_LIMIT_NOTE + ".",
+    ),
+    ModelEntry(
+        id="qwen4-35b-a3b",
+        name="Qwen4-35B-A3B (MoE, Strata)",
+        modality="chat",
+        engines=("strata", "vllm", "llama.cpp"),
+        source="Qwen/Qwen4-35B-A3B",
+        size_gb=20.0,
+        vram_gb_min=20.0,
+        status="known",
+        note="35B-A3B MoE chat model; fits single 24 GB GPU via Strata MoE "
+             "offloading or quantized GGUF.",
+    ),
+    ModelEntry(
+        id="qwen-image-2.1-uncensored",
+        name="Qwen-Image-2.1 Uncensored Omni (INT8 Turbo)",
+        modality="image",
+        engines=("comfyui",),
+        source="chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized",
+        size_gb=12.0,
+        vram_gb_min=16.0,
+        status="known",
+        note="Uncensored INT8 ConvRot + 4-step Turbo LoRA; PE-free direct "
+             "TextEncodeQwenImage21 workflow (4 steps, cfg 1). "
+             + COMFYUI_LIMIT_NOTE + ".",
+    ),
+    ModelEntry(
+        id="z-image-turbo",
+        name="Z-Image-Turbo (INT8 ConvRot)",
+        modality="image",
+        engines=("comfyui",),
+        source="Comfy-Org/z_image_turbo",
+        size_gb=11.0,
+        vram_gb_min=12.0,
+        status="known",
+        note="Apache-2.0; fast 8-step T2I with Qwen-3-4B text encoder "
+             "(lumina2). Fits single 24 GB GPU comfortably. "
+             + COMFYUI_LIMIT_NOTE + ".",
+    ),
+    ModelEntry(
+        id="wan-2.2-rapid-aio",
+        name="Wan 2.2 14B Rapid AIO (t2v / i2v)",
+        modality="video",
+        engines=("comfyui",),
+        source="Phr00t/WAN2.2-14B-Rapid-AllInOne",
+        size_gb=18.0,
+        vram_gb_min=20.0,
+        status="known",
+        note="Single-checkpoint MEGA AIO v12.2 (t2v/i2v); 832x480, 4 steps, "
+             "cfg 1, dpmpp_sde/beta. " + COMFYUI_LIMIT_NOTE + ".",
     ),
     # --- 3d ---
     ModelEntry(

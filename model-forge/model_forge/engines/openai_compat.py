@@ -27,7 +27,7 @@ def served_models(base_url: str) -> list[str]:
         with urllib.request.urlopen(f"{root}/v1/models",
                                     timeout=_TIMEOUT_S) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
-        return [m.get("id", "") for m in data.get("data", [])][:8]
+        return [m.get("id", "") for m in data.get("data", []) if m.get("id")]
     except (urllib.error.URLError, OSError, ValueError):
         return []
 
@@ -41,12 +41,15 @@ def detect(base_url: str = "") -> EngineStatus:
             modalities += ["image", "image_edit"]
         if route_exists(root, "/v1/videos"):
             modalities += ["video"]
+        preview = ", ".join(models[:8])
+        if len(models) > 8:
+            preview += f" (+{len(models) - 8} more)"
         return EngineStatus(
             id="openai-compatible",
             display_name="OpenAI-compatible endpoint",
             available=True,
             endpoint=root,
-            detail=f"serving {', '.join(models)} — engine identity unknown; "
+            detail=f"serving {preview} — engine identity unknown; "
                    "could be vLLM, Strata, llama-swap, a broker, ...",
             modalities=tuple(modalities),
             models_loaded=tuple(m for m in models if m),

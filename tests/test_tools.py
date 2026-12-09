@@ -1219,9 +1219,9 @@ def test_install_schema_example_is_a_real_repo_path():
 
 _OLLAMA_URL = "https://ollama.com/install.sh"
 _OLLAMA_SHA = ("25f64b810b947145095956533e1bdf56eacea2673c55a7e586be4515fc882c9f")
-_STRATA_URL = ("https://github.com/Niko1221/Strata/releases/download/v0.2.15/"
+_STRATA_URL = ("https://github.com/Niko1221/Strata/releases/download/v0.2.29/"
                "install.sh")
-_STRATA_SHA = ("1fcfbab133880249b7a6eaefb643f25b29a9b8f45624d2d8673e35948c329eda")
+_STRATA_SHA = ("d67f9fb21904dad2f19909452e67b9ba7f0fc93454b9447c3a02b91fc0002e4")
 _MAYA_REPO = "https://github.com/mw00/project-maya"
 _MAYA_COMMIT = "56b5216ab4464ac41c26b1be32eb63b98de53d0a"
 
@@ -1313,7 +1313,7 @@ def test_engine_install_plan_shows_pinned_command_before_execute(tmp_path,
     # strata pins a fixed tag, never releases/latest
     strata = json.loads(tools.model_forge_install(
         {"action": "engine_install", "engine": "strata"}))
-    assert "releases/download/v0.2.15/install.sh" in strata["pipeline"]
+    assert "releases/download/v0.2.29/install.sh" in strata["pipeline"]
     assert _STRATA_SHA in strata["pipeline"] and "latest" not in strata["pipeline"]
     # maya pins a commit, and only then runs ./setup.sh in the checkout
     maya = json.loads(tools.model_forge_install(
@@ -1346,7 +1346,7 @@ def test_policy_hook_engine_install_approve_directive():
                            "execute": True})
     assert d["rule_key"] == "model-forge:engine_install"
     assert _plan_command("strata") in d["message"]
-    assert "v0.2.15" in d["message"] and "latest" not in d["message"]
+    assert "v0.2.29" in d["message"] and "latest" not in d["message"]
     # maya: the pinned commit is shown
     d = tools.policy_hook("model_forge_install",
                           {"action": "engine_install", "engine": "maya",

@@ -105,20 +105,34 @@ def topology_entries(config: "FacadeConfig | None" = None) -> tuple[ModelEntry, 
     """The lane runtime entries, resolved from ``config`` (defaults when
     ``config`` is None)."""
     config = config or FacadeConfig()
+    chat_id = config.llm_canonical_id or CHAT_MODEL_ID
+    chat_engine = config.chat_engine or "vllm"
+    chat_gpu_count = int(config.chat_gpu_count)
+    chat_unit = (config.chat_systemd_unit or "").strip()
+    if chat_unit:
+        chat_runtime = {
+            "kind": "systemd",
+            "name": chat_unit,
+            "health_url": config.chat_health_url,
+            "boot_budget_s": float(config.chat_boot_s),
+            "gpu_count": chat_gpu_count,
+        }
+    else:
+        chat_runtime = {
+            "kind": "container",
+            "name": config.chat_container,
+            "health_url": config.chat_health_url,
+            "boot_budget_s": float(config.chat_boot_s),
+            "gpu_count": chat_gpu_count,
+        }
     return (
         ModelEntry(
-            id=CHAT_MODEL_ID,
-            name="Qwen3.8-27B-FP8 vLLM TP2 lane",
+            id=chat_id,
+            name=f"{chat_id} {chat_engine} lane",
             modality="chat",
-            engines=("vllm",),
-            source=CHAT_MODEL_ID,
-            runtime={
-                "kind": "container",
-                "name": config.chat_container,
-                "health_url": config.chat_health_url,
-                "boot_budget_s": float(config.chat_boot_s),
-                "gpu_count": 2,
-            },
+            engines=(chat_engine,),
+            source=chat_id,
+            runtime=chat_runtime,
         ),
         ModelEntry(
             id="comfyui-gen-lane",
@@ -168,11 +182,14 @@ def topology_bookings(config: "FacadeConfig | None" = None) -> dict[str, dict]:
     the chat id) for a shadow/stub deployment; ``None`` uses the production
     defaults.
     """
+    chat_id = (config.llm_canonical_id if config is not None and config.llm_canonical_id
+               else CHAT_MODEL_ID)
+    chat_booked = float(config.chat_booked_gb) if config is not None else CHAT_BOOKED_GB
     chat_boot = float(config.chat_boot_s) if config is not None else CHAT_BOOT_S
     gen_boot = float(config.gen_boot_s) if config is not None else GEN_BOOT_S
     bookings: dict[str, dict] = {
-        CHAT_MODEL_ID: {"vram_gb": CHAT_BOOKED_GB, "source": "published",
-                        "load_s": chat_boot},
+        chat_id: {"vram_gb": chat_booked, "source": "published",
+                  "load_s": chat_boot},
     }
     reg = registry_bookings()
     for wf in GEN_WORKFLOW_IDS:
@@ -191,17 +208,18 @@ def topology_bookings(config: "FacadeConfig | None" = None) -> dict[str, dict]:
 # ---------------------------------------------------------------------------
 
 def build_stack(config: FacadeConfig | None = None, *,
-                docker_runner=None, health=None, sleep=None, clock=None,
-                http=None, comfy_runner=None) -> dict:
+                docker_runner=None, systemd_runner=None, health=None,
+                sleep=None, clock=None, http=None, comfy_runner=None) -> dict:
     """Assemble the running facade from the tested parts (no side effects
     beyond installing the optional health seam).
 
-    ``docker_runner`` / ``sleep`` / ``clock`` are the docker CLI seams threaded
-    straight to ``runtime_lifecycle_for``; ``health`` installs the container
-    health probe (``model_forge.broker._http_healthy`` — a module-level seam the
-    container adapter calls, since the registry factory threads no instance
-    probe) so callers can wire it in one call; ``http`` is the ComfyUI HTTP
-    client seam; ``comfy_runner`` overrides the runner wholesale.
+    ``docker_runner`` / ``systemd_runner`` / ``sleep`` / ``clock`` are the
+    lifecycle CLI seams threaded straight to ``runtime_lifecycle_for``;
+    ``health`` installs the container health probe (``model_forge.broker._http_healthy``
+    — a module-level seam the container adapter calls, since the registry
+    factory threads no instance probe) so callers can wire it in one call;
+    ``http`` is the ComfyUI HTTP client seam; ``comfy_runner`` overrides the
+    runner wholesale.
 
     Returns the wired pieces so callers (the entrypoint, the tests) can inspect
     or drive them: the ledger/planner/orchestrator, the per-engine adapters, the
@@ -215,24 +233,31 @@ def build_stack(config: FacadeConfig | None = None, *,
     # the facade's gen claims, so the planner sees the chat resident and evicts
     # it for a gen claim, then restores it on release.
     target_id = config.gen_target_id
-    ledger.set_budget(target_id, MACHINE_VRAM_GB)
+    ledger.set_budget(target_id, float(config.machine_vram_gb))
     planner = EvictionPlanner(ledger, clock=clock)
 
     if health is not None:
         broker._http_healthy = health
 
-    seams: dict = {}
-    if docker_runner is not None:
-        seams["runner"] = docker_runner
+    base_seams: dict = {}
     if sleep is not None:
-        seams["sleep"] = sleep
+        base_seams["sleep"] = sleep
     if clock is not None:
-        seams["clock"] = clock
+        base_seams["clock"] = clock
 
     adapters: dict = {}
     for entry in entries:
+        seams = dict(base_seams)
+        kind = (entry.runtime or {}).get("kind")
+        if kind == "systemd":
+            if systemd_runner is not None:
+                seams["runner"] = systemd_runner
+            elif docker_runner is not None:
+                seams["runner"] = docker_runner
+        elif docker_runner is not None:
+            seams["runner"] = docker_runner
         lifecycle = runtime_lifecycle_for(entry, **seams)
-        if lifecycle is not None:                 # all reference lanes are containers
+        if lifecycle is not None:
             adapters[lifecycle.engine_id] = lifecycle
 
     orchestrator = Orchestrator(ledger, planner, adapters, clock=clock)
@@ -284,11 +309,16 @@ _ENV_TO_FIELD = {
     # the same seam a stub-based acceptance run needs. Absent any override,
     # the packaged defaults apply (see FacadeConfig).
     "CHAT_CONTAINER": "chat_container",
+    "CHAT_SYSTEMD_UNIT": "chat_systemd_unit",
     "CHAT_HEALTH_URL": "chat_health_url",
     "GEN_CONTAINER": "gen_container",
     "GEN_HEALTH_URL": "gen_health_url",
     "CHAT_BOOT_S": "chat_boot_s",
     "GEN_BOOT_S": "gen_boot_s",
+    "MACHINE_VRAM_GB": "machine_vram_gb",
+    "CHAT_BOOKED_GB": "chat_booked_gb",
+    "CHAT_GPU_COUNT": "chat_gpu_count",
+    "CHAT_ENGINE": "chat_engine",
     "COMFY_OUTPUT_DIR": "comfy_output_dir",
     # The ComfyUI args file the startup preflight checks for --novram (the h3
     # video models require it on a 24 GB card; see facade.comfy_args_state for
@@ -390,6 +420,11 @@ def resolve_settings(env: dict | None = None, config_file: str | None = None,
             merged[field] = value
 
     field_kwargs = {k: v for k, v in merged.items() if k in _FACADE_FIELDS}
+    for fkey in ("machine_vram_gb", "chat_booked_gb", "chat_boot_s", "gen_boot_s", "upstream_timeout_s"):
+        if fkey in field_kwargs and not isinstance(field_kwargs[fkey], float):
+            field_kwargs[fkey] = float(field_kwargs[fkey])
+    if "chat_gpu_count" in field_kwargs and not isinstance(field_kwargs["chat_gpu_count"], int):
+        field_kwargs["chat_gpu_count"] = int(field_kwargs["chat_gpu_count"])
     try:
         port_int = int(str(resolved_port))
     except (TypeError, ValueError):
@@ -520,10 +555,10 @@ def main(argv=None) -> int:
         except (ValueError, OSError):  # not the main thread / unsupported
             pass
 
-    lanes = ", ".join(f"{eid}:{getattr(a, '_container', '?')}"
+    lanes = ", ".join(f"{eid}:{getattr(a, '_unit', None) or getattr(a, '_container', '?')}"
                       for eid, a in sorted(stack["adapters"].items()))
     _log(f"listening on {host}:{port} — lanes [{lanes}] — target "
-         f"{stack['target_id']!r}, budget {MACHINE_VRAM_GB:g} GB")
+         f"{stack['target_id']!r}, budget {float(config.machine_vram_gb):g} GB")
     try:
         server.serve_forever(poll_interval=0.5)
     finally:

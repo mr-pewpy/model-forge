@@ -612,7 +612,7 @@ def test_install_handler_multi_file_lists_components(tmp_path, monkeypatch):
 # --- engine provisioning: engine_install plans + discovery integration ------
 
 _OLLAMA_SHA = "25f64b810b947145095956533e1bdf56eacea2673c55a7e586be4515fc882c9f"
-_STRATA_SHA = "1fcfbab133880249b7a6eaefb643f25b29a9b8f45624d2d8673e35948c329eda"
+_STRATA_SHA = "d67f9fb21904dad2f19909452e67b9ba7f0fc93454b9447c3a02b91fc0002e4"
 
 
 def test_engine_install_plan_vendor_commands():
@@ -650,7 +650,7 @@ def test_engine_install_commands_are_pinned_not_release_latest():
     # ref and never a model-supplied string.
     from model_forge.tools import engine_install_plan
     strata = engine_install_plan("strata")
-    assert ("https://github.com/Niko1221/Strata/releases/download/v0.2.15/"
+    assert ("https://github.com/Niko1221/Strata/releases/download/v0.2.29/"
             "install.sh") in strata["pipeline"]
     assert "latest" not in strata["pipeline"] and "latest" not in strata["command"]
     assert _STRATA_SHA in strata["pipeline"]
@@ -681,7 +681,7 @@ def test_engine_status_strings_advertise_no_unpinned_install(monkeypatch):
         assert " && ./setup.sh" not in detail          # no unpinned clone+run
         assert "install.sh | sh" not in detail         # no pipe-to-shell
     # and the pinned provenance is named instead
-    assert "1fcfbab133880249b7a6eaefb643f25b29a9b8f45624d2d8673e35948c329eda" \
+    assert "d67f9fb21904dad2f19909452e67b9ba7f0fc93454b9447c3a02b91fc0002e4" \
         in strata.detect("").detail
     assert "56b5216ab4464ac41c26b1be32eb63b98de53d0a" in maya.detect("").detail
 

@@ -1599,23 +1599,246 @@ class DockerContainerLifecycle(EngineLifecycle):
                           f"({source})"}
 
 
+def _systemctl_argv(args: list) -> list:
+    return ["systemctl", *[str(a) for a in args]]
+
+
+def _run_systemctl(args):
+    """Default systemd runner: ``subprocess ['systemctl', <args>]`` with
+    ``shell=False`` and the trimmed host environment. Unit tests inject a fake
+    runner and never touch systemd."""
+    return subprocess.Popen(_systemctl_argv(args), shell=False,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env=_minimal_docker_env())
+
+
+def _systemd_state(runner, unit: str) -> bool | None:
+    """Best-effort unit active state from ``systemctl is-active <unit>``:
+    ``True`` when active/activating/reloading, ``False`` when inactive/failed,
+    ``None`` when unreadable."""
+    proc = runner(["is-active", unit])
+    communicate = getattr(proc, "communicate", None)
+    if not callable(communicate):
+        return None
+    try:
+        stdout, _ = communicate(timeout=5.0)
+    except Exception:  # noqa: BLE001 — unreadable, not an error here
+        return None
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode("utf-8", "replace")
+    token = (stdout or "").strip().lower()
+    if token in ("active", "activating", "reloading"):
+        return True
+    if token in ("inactive", "failed", "deactivating", "dead"):
+        return False
+    return None
+
+
+class SystemdUnitLifecycle(EngineLifecycle):
+    """A host-native systemd unit engine: start the unit, poll its health
+    endpoint, stop the unit to evict and free GPU VRAM.
+
+    Mirrors ``DockerContainerLifecycle``'s exact interface (``ensure_loaded``,
+    ``release``, ``probe``, ``stops_externally_started``) for host-native
+    services such as Strata running under systemd instead of Docker.
+    """
+
+    WARM_PATH = ("systemd unit stop/start (systemctl stop frees the GPU; "
+                 "cold boot waits for the health endpoint)")
+    LIFECYCLE = "systemd unit stop/start (systemctl stop frees the GPU)"
+    POLL_INTERVAL_S = 2.0
+
+    def __init__(self, engine_id, *, unit: str, health_url: str,
+                 boot_budget_s: float, gpu_count: int = 1, runner=None,
+                 sleep=None, clock=None, stop_budget_s: float = 60.0):
+        self.engine_id = str(engine_id)
+        self._unit = str(unit)
+        self._health_url = str(health_url)
+        self._boot_budget_s = float(boot_budget_s)
+        self._gpu_count = int(gpu_count)
+        self._runner = runner or _run_systemctl
+        self._sleep = sleep or time.sleep
+        self._clock = clock or time.monotonic
+        self._stop_budget_s = float(stop_budget_s)
+        self._running = False
+        self._booting = False
+        self._serving: str | None = None
+        self._started_by_plugin = False
+
+    def ensure_loaded(self, model_id, **_ignored) -> dict:
+        row = {"ok": False, "engine": self.engine_id, "action": "load",
+               "model_id": model_id, "unit": self._unit,
+               "lifecycle": self.LIFECYCLE,
+               "loading_state": loading_state(self._boot_budget_s)}
+        if self._running and not self._booting:
+            self._serving = model_id
+            return {**row, "ok": True, "state": "ready",
+                    "gpu_count": self._gpu_count,
+                    "reason": f"systemd unit {self._unit!r} is already "
+                              f"active — nothing to start"}
+        did_start = False
+        if not self._running:
+            try:
+                prior = _systemd_state(self._runner, self._unit)
+            except Exception:  # noqa: BLE001 — unreadable -> fail-safe external
+                prior = None
+            self._started_by_plugin = (prior is False)
+            try:
+                self._runner(["start", self._unit])
+            except Exception as exc:  # noqa: BLE001 — honest row, never a raise
+                return {**row, "reason": f"systemctl start {self._unit!r} "
+                                         f"failed: {type(exc).__name__}: {exc}"}
+            self._running = True
+            did_start = (prior is not True)
+        start = self._clock()
+        while True:
+            if _http_healthy(self._health_url):
+                self._running = True
+                self._booting = False
+                self._serving = model_id
+                started = ("started systemd unit" if did_start
+                           else "systemd unit already active")
+                return {**row, "ok": True, "state": "ready",
+                        "gpu_count": self._gpu_count,
+                        "reason": f"{started} {self._unit!r} and it "
+                                  f"answered healthy at {self._health_url} — "
+                                  f"the engine is ready"}
+            elapsed = self._clock() - start
+            if elapsed >= self._boot_budget_s:
+                self._running = True
+                self._booting = True
+                self._serving = model_id
+                return {**row, "state": "booting", "reason":
+                        f"cold-boot budget {self._boot_budget_s:g}s expired "
+                        f"after {elapsed:g}s waiting for {self._health_url} "
+                        f"— systemd unit {self._unit!r} is active but never "
+                        f"became healthy (may hold partial VRAM)"}
+            self._sleep(self.POLL_INTERVAL_S)
+
+    def _await_stopped(self, handle) -> bool:
+        start = self._clock()
+        joined = False
+        while True:
+            try:
+                observed = _systemd_state(self._runner, self._unit)
+            except Exception:  # noqa: BLE001
+                observed = None
+            if observed is False:
+                return True
+            if observed is None:
+                if not joined:
+                    joined = True
+                    if not self._join(handle):
+                        return False
+                return True
+            if self._clock() - start >= self._stop_budget_s:
+                return False
+            self._sleep(self.POLL_INTERVAL_S)
+
+    def _join(self, handle) -> bool:
+        wait = getattr(handle, "wait", None)
+        if not callable(wait):
+            return True
+        try:
+            wait(timeout=self._stop_budget_s)
+        except TypeError:
+            try:
+                wait()
+            except Exception:  # noqa: BLE001
+                return True
+        except Exception:  # noqa: BLE001
+            return True
+        poll = getattr(handle, "poll", None)
+        if callable(poll):
+            try:
+                return poll() is not None
+            except Exception:  # noqa: BLE001
+                return True
+        return True
+
+    def stops_externally_started(self, model_id: str = "") -> bool:
+        return bool(self._running and not self._started_by_plugin)
+
+    def release(self, model_id) -> dict:
+        external = bool(self._running and not self._started_by_plugin)
+        base = {"engine": self.engine_id, "action": "release",
+                "model_id": model_id, "unit": self._unit,
+                "lifecycle": self.LIFECYCLE,
+                "stopped_external": external,
+                "provenance": ("external" if external else "plugin")}
+        try:
+            handle = self._runner(["stop", self._unit])
+        except Exception as exc:  # noqa: BLE001 — honest row, never a raise
+            return {**base, "ok": False, "state": "running",
+                    "reason": f"systemctl stop {self._unit!r} failed: "
+                              f"{type(exc).__name__}: {exc} — the unit "
+                              f"may still hold VRAM"}
+        if not self._await_stopped(handle):
+            return {**base, "ok": False, "state": "stopping",
+                    "reason": f"systemctl stop {self._unit!r} was issued "
+                              f"but the unit had not reached inactive "
+                              f"when the {self._stop_budget_s:g}s stop "
+                              f"budget expired — NOT released (its VRAM is "
+                              f"not yet free)"}
+        self._running = False
+        self._booting = False
+        self._serving = None
+        return {**base, "ok": True, "state": "released",
+                "reason": f"stopped systemd unit {self._unit!r} (systemctl "
+                          f"stop) — confirmed inactive within the "
+                          f"{self._stop_budget_s:g}s stop budget; its VRAM "
+                          f"is freed once the service exits"}
+
+    def probe(self) -> dict:
+        try:
+            observed = _systemd_state(self._runner, self._unit)
+        except Exception as exc:  # noqa: BLE001 — probes fail soft
+            return {"ok": False, "engine": self.engine_id, "state": "unknown",
+                    "resident": [], "unit": self._unit,
+                    "reason": f"systemd unit {self._unit!r} state probe "
+                              f"failed: {type(exc).__name__}: {exc} — "
+                              f"residency unknown (fail-soft)"}
+        if observed is None:
+            observed = self._running
+            source = "tracked state — systemctl is-active unreadable"
+        else:
+            self._running = observed
+            source = "systemctl is-active"
+            if not observed:
+                self._booting = False
+        if not observed:
+            state = "stopped"
+        elif self._booting:
+            state = "booting"
+        else:
+            state = "running"
+        return {"ok": True, "engine": self.engine_id, "state": state,
+                "resident": [self._serving] if (observed and self._serving)
+                           else [],
+                "unit": self._unit, "gpu_count": self._gpu_count,
+                "reason": f"systemd unit {self._unit!r} is {state} "
+                          f"({source})"}
+
+
 def runtime_lifecycle_for(entry, **seams):
     """Build the runtime lifecycle a registry entry declares, or ``None``.
 
     ``entry.runtime`` is the ModelEntry runtime dict: ``{"kind": "container",
     "name": …, "health_url": …, "boot_budget_s": …, "gpu_count": …}`` builds a
-    ``DockerContainerLifecycle``; anything else (no runtime, or a
+    ``DockerContainerLifecycle``; ``{"kind": "systemd", ...}`` builds a
+    ``SystemdUnitLifecycle``; anything else (no runtime, or a
     ``kind="process"`` entry) returns ``None`` so process engines keep using
     the existing adapters (llama.cpp, vLLM).
 
     ``seams`` (``runner`` / ``sleep`` / ``clock``, plus an optional
     ``engine_id`` override — default: the entry's first engine id) pass
-    straight through to the adapter. Fail closed: a container entry with no
-    boot budget raises — this factory never invents a per-engine number, so a
-    malformed registry surfaces loudly rather than at a guessed boot wait. A
-    duck-typed entry (no ModelEntry parse validation) whose runtime dict is
-    missing ``name``/``health_url`` likewise raises a clear ``ValueError``
-    NAMING the missing key, never a bare ``KeyError`` from the constructor.
+    straight through to the adapter. Fail closed: a container/systemd entry
+    with no boot budget raises — this factory never invents a per-engine
+    number, so a malformed registry surfaces loudly rather than at a guessed
+    boot wait. A duck-typed entry (no ModelEntry parse validation) whose
+    runtime dict is missing ``name``/``health_url`` likewise raises a clear
+    ``ValueError`` NAMING the missing key, never a bare ``KeyError`` from the
+    constructor.
     """
     runtime = getattr(entry, "runtime", None)
     if runtime is None:
@@ -1628,17 +1851,17 @@ def runtime_lifecycle_for(entry, **seams):
     kind = runtime.get("kind")
     if kind == "process":
         return None
-    if kind != "container":
+    if kind not in ("container", "systemd"):
         raise ValueError(
             f"registry entry {getattr(entry, 'id', '?')!r}: runtime.kind must "
-            f"be 'container' or 'process' to build a lifecycle, got {kind!r} "
-            f"(fail-closed)")
+            f"be 'container', 'systemd', or 'process' to build a lifecycle, "
+            f"got {kind!r} (fail-closed)")
     for key in ("name", "health_url"):
         if not runtime.get(key):
             raise ValueError(
-                f"container runtime for {getattr(entry, 'id', '?')!r} "
-                f"declares no {key} — refusing to guess a container name or "
-                f"health URL (fail-closed)")
+                f"{kind} runtime for {getattr(entry, 'id', '?')!r} "
+                f"declares no {key} — refusing to guess a unit/container name "
+                f"or health URL (fail-closed)")
     engine_id = seams.pop("engine_id", None)
     if not engine_id:
         engines = getattr(entry, "engines", ()) or ()
@@ -1646,9 +1869,14 @@ def runtime_lifecycle_for(entry, **seams):
     budget = runtime.get("boot_budget_s")
     if budget is None:
         raise ValueError(
-            f"container runtime for {getattr(entry, 'id', '?')!r} declares no "
+            f"{kind} runtime for {getattr(entry, 'id', '?')!r} declares no "
             f"boot_budget_s — refusing to invent a cold-boot budget "
             f"(fail-closed)")
+    if kind == "systemd":
+        return SystemdUnitLifecycle(
+            engine_id, unit=runtime["name"],
+            health_url=runtime["health_url"], boot_budget_s=float(budget),
+            gpu_count=int(runtime.get("gpu_count", 1)), **seams)
     return DockerContainerLifecycle(
         engine_id, container=runtime["name"],
         health_url=runtime["health_url"], boot_budget_s=float(budget),

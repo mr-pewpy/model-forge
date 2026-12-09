@@ -402,7 +402,7 @@ alternative, and what would unblock each item — is in
   executes PINNED, checksum-verified vendor installers in a background
   process, and only after explicit user approval at the human-approval gate:
   Ollama's install script (downloaded and checked against a pinned SHA-256),
-  Strata's pinned `v0.2.15` release installer (also SHA-256 checked — never
+  Strata's pinned `v0.2.29` release installer (also SHA-256 checked — never
   `releases/latest`), and Project Maya (cloned, checked out at a pinned
   commit, HEAD re-verified, then `./setup.sh`). A checksum or checkout
   mismatch runs nothing. The installer child gets a minimal environment

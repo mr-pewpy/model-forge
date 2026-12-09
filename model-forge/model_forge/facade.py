@@ -106,12 +106,16 @@ CHAT_MODEL_ID = "Qwen/Qwen3.8-27B-FP8"
 
 GEN_MODELS: dict[str, str] = {
     "gen/qwen-image-2.1": "image",
+    "gen/qwen-image-2.1-uncensored": "image",
     "gen/qwen-image-2.1-edit": "image",
     "gen/qwen-image-2.1-cutout": "image",
+    "gen/z-image-turbo": "image",
     "gen/moss-image": "image",
     "gen/h3-t2v": "video",
     "gen/h3-i2v": "video",
     "gen/h3-r2v": "video",
+    "gen/wan22-t2v": "video",
+    "gen/wan22-i2v": "video",
 }
 
 # Per-model advertisement metadata, ported from the broker config.yaml
@@ -159,6 +163,26 @@ MODELS_ADVERTISED: dict[str, dict] = {
         "engine": "comfyui",
         "capabilities": {"input": ["text"], "output": ["image"]},
     },
+    "gen/qwen-image-2.1-uncensored": {
+        "label": "Qwen-Image-2.1 Uncensored Omni (INT8 Turbo)",
+        "description": (
+            "ChatR Labs uncensored Omni INT8 ConvRot + 4-step Turbo LoRA, "
+            "direct PE-free TextEncodeQwenImage21 (no TextGenerate refusal "
+            "layer). 4 steps, cfg 1."
+        ),
+        "engine": "comfyui",
+        "capabilities": {"input": ["text"], "output": ["image"]},
+    },
+    "gen/z-image-turbo": {
+        "label": "Z-Image-Turbo (INT8 ConvRot)",
+        "description": (
+            "Tongyi-MAI Z-Image-Turbo INT8 ConvRot with Qwen-3-4B text "
+            "encoder (lumina2). Fast 8-step text-to-image, cfg 1."
+        ),
+        "engine": "comfyui",
+        "license": "apache-2.0",
+        "capabilities": {"input": ["text"], "output": ["image"]},
+    },
     "gen/qwen-image-2.1-edit": {
         "label": "Qwen-Image-2.1 Edit",
         "description": (
@@ -194,6 +218,26 @@ MODELS_ADVERTISED: dict[str, dict] = {
         "label": "MiniMax H3 reference-to-video",
         "description": "Reference-image-to-video. 1024x576.",
         "engine": "comfyui",
+        "capabilities": {"input": ["text", "image"], "output": ["video"]},
+    },
+    "gen/wan22-t2v": {
+        "label": "Wan 2.2 14B Rapid AIO text-to-video",
+        "description": (
+            "Phr00t WAN 2.2 14B Rapid MEGA AIO v12.2 text-to-video. "
+            "832x480, 4 steps, cfg 1, dpmpp_sde/beta."
+        ),
+        "engine": "comfyui",
+        "license": "apache-2.0",
+        "capabilities": {"input": ["text"], "output": ["video"]},
+    },
+    "gen/wan22-i2v": {
+        "label": "Wan 2.2 14B Rapid AIO image-to-video",
+        "description": (
+            "Phr00t WAN 2.2 14B Rapid MEGA AIO v12.2 image-to-video "
+            "(first-frame animation). 832x480, 4 steps, cfg 1, dpmpp_sde/beta."
+        ),
+        "engine": "comfyui",
+        "license": "apache-2.0",
         "capabilities": {"input": ["text", "image"], "output": ["video"]},
     },
 }
@@ -297,11 +341,16 @@ class FacadeConfig:
     # stack. Defaults are byte-identical to serve.py's former hardcoded
     # TOPOLOGY_ENTRIES, so behaviour is unchanged when nothing overrides them.
     chat_container: str = "chat-engine"
+    chat_systemd_unit: str = ""
     chat_health_url: str = "http://127.0.0.1:8000/health"
     gen_container: str = "gen-engine"
     gen_health_url: str = "http://127.0.0.1:18188/"
     chat_boot_s: float = 480.0
     gen_boot_s: float = 600.0
+    machine_vram_gb: float = 48.0
+    chat_booked_gb: float = 45.6
+    chat_gpu_count: int = 2
+    chat_engine: str = "vllm"
     # Absolute base under which the runner resolves collected ComfyUI outputs.
     # The ai-dock image mounts its output dir at /output; a stub deployment
     # points this at a stub-writable dir under assets_dir so /assets serves it.
@@ -565,24 +614,29 @@ class FacadeService:
         "rewrite ids then enrich" order).
         """
         data: list[dict] = []
-        data.append(_enrich({"id": CHAT_MODEL_ID, "object": "model", "created": 0,
-                             "owned_by": "vllm"}))
+        chat_id = self.config.llm_canonical_id or CHAT_MODEL_ID
+        chat_engine = self.config.chat_engine or _CHAT_ENGINE
+        data.append(_enrich({"id": chat_id, "object": "model", "created": 0,
+                             "owned_by": chat_engine},
+                            meta=self.models.get(chat_id)))
         for mid, kind in GEN_MODELS.items():
             data.append(_enrich({"id": mid, "object": "model", "created": 0,
                                  "owned_by": "comfyui", "output_kind": kind,
                                  "kind": kind}))
         for alias, target in self.aliases.items():
+            resolved_target = chat_id if target == CHAT_MODEL_ID else target
+            owned = chat_engine if resolved_target == chat_id else _owned_by(resolved_target)
             entry = {"id": alias, "object": "model", "created": 0,
-                     "owned_by": _owned_by(target), "alias_of": target}
+                     "owned_by": owned, "alias_of": resolved_target}
             # output_kind/kind live in GEN_MODELS, not MODELS_ADVERTISED, so a
             # gen-lane alias must inherit them explicitly — otherwise a client
             # routing on output_kind sees the alias as untyped (the canonical
             # id it points at is advertised with a kind).
-            if target in GEN_MODELS:
-                kind = GEN_MODELS[target]
+            if resolved_target in GEN_MODELS:
+                kind = GEN_MODELS[resolved_target]
                 entry["output_kind"] = kind
                 entry["kind"] = kind
-            data.append(_enrich(entry, meta=self.models.get(target)))
+            data.append(_enrich(entry, meta=self.models.get(resolved_target)))
         return {"object": "list", "data": data}
 
     # -- health --------------------------------------------------------------
@@ -738,6 +792,9 @@ class FacadeService:
 
         model_id = str(body.get("model", ""))
         canonical = resolve(model_id, self.aliases)
+        chat_id = self.config.llm_canonical_id or CHAT_MODEL_ID
+        if canonical == CHAT_MODEL_ID and chat_id != CHAT_MODEL_ID:
+            canonical = chat_id
         if canonical != model_id:
             body["model"] = canonical
             model_id = canonical
@@ -761,7 +818,8 @@ class FacadeService:
                         "busy")
                 # 3. wake the chat lane: claim -> chat-engine ensure_loaded.
                 scope = f"chat-{token}" if token else f"chat-{uuid4().hex[:12]}"
-                request = _LoadRequest(model_id=model_id, engine=_CHAT_ENGINE,
+                chat_engine = self.config.chat_engine or _CHAT_ENGINE
+                request = _LoadRequest(model_id=model_id, engine=chat_engine,
                                        lane="chat", modality="chat")
                 claim = orchestrator.claim(
                     scope, self.config.gen_target_id, request) or {}
@@ -777,8 +835,9 @@ class FacadeService:
 
             out_raw = json.dumps(body).encode()
             headers = {"Content-Type": "application/json"}  # explicit — see module doc
-            if self.config.llm_api_key:
-                headers["Authorization"] = f"Bearer {self.config.llm_api_key}"
+            api_key = (self.config.llm_api_key or "").strip()
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
             status, text = self._upstream(out_raw, headers)
             return int(status), text if isinstance(text, bytes) else str(text).encode()
         finally:
@@ -1056,8 +1115,10 @@ class FacadeService:
         fn = getattr(self._orchestrator, "adopt_live", None)
         if callable(fn):
             try:
-                row = fn(self.config.gen_target_id, CHAT_MODEL_ID,
-                         _CHAT_ENGINE, lane="chat")
+                chat_id = self.config.llm_canonical_id or CHAT_MODEL_ID
+                chat_engine = self.config.chat_engine or _CHAT_ENGINE
+                row = fn(self.config.gen_target_id, chat_id,
+                         chat_engine, lane="chat")
             except Exception as e:  # noqa: BLE001 — honest row, never a raise
                 row = None
                 rows["adopt"] = {"ok": True, "adopted": False,

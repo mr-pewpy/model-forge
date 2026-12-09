@@ -26,6 +26,7 @@ never touch the network — the same seam style the broker lifecycle adapters in
 from __future__ import annotations
 
 import base64
+import http.client
 import ipaddress
 import json
 import os
@@ -410,7 +411,9 @@ class ComfyWorkflowRunner:
 
     def __init__(self, base_url: str, *, http=None, sleep=None,
                  poll_interval_s: float = 2.0, submit_retries: int = 6,
-                 retry_sleep_s: float = 10.0, history_timeout_s: float = 3600.0,
+                 retry_sleep_s: float = 10.0, connect_retries: int = 10,
+                 connect_retry_sleep_s: float = 3.0,
+                 history_timeout_s: float = 3600.0,
                  output_dir: str = "/output", workflows=None,
                  request_timeout_s: float = 60.0, fetch_timeout_s: float = 60.0):
         self.base = (base_url or "").rstrip("/")
@@ -419,6 +422,8 @@ class ComfyWorkflowRunner:
         self._poll_interval_s = poll_interval_s
         self._submit_retries = max(1, int(submit_retries))
         self._retry_sleep_s = retry_sleep_s
+        self._connect_retries = max(1, int(connect_retries))
+        self._connect_retry_sleep_s = connect_retry_sleep_s
         self._history_timeout_s = history_timeout_s
         # Absolute base under which collected outputs are resolved. ComfyUI's
         # ai-dock image mounts the output dir at /output; override for other
@@ -572,16 +577,19 @@ class ComfyWorkflowRunner:
     # -- submit / poll / collect -----------------------------------------
 
     def _submit(self, graph: dict, client_id: str) -> tuple[str | None, str]:
-        """``POST /prompt`` with the 405 cold-boot retry. Returns
-        ``(prompt_id, "")`` on success or ``(None, reason)`` honestly.
+        """``POST /prompt`` with 405 cold-boot and transient connection retry.
+        Returns ``(prompt_id, "")`` on success or ``(None, reason)`` honestly.
 
         A cold ai-dock boot answers 405 on ``/prompt`` for the first tens of
         seconds (100% of submits fail without this loop — verified in
-        production). Retry up to ``submit_retries`` times, sleeping
-        ``retry_sleep_s`` between attempts. A connection refusal is a DOWN
-        container, not a booting one — reported honestly, never retried."""
+        production), and briefly refuses/resets connections while the container
+        or nginx proxy restarts (e.g. after ``comfy_args.conf`` flips to
+        ``--novram`` or between back-to-back jobs). Both windows are retried
+        within separate bounded budgets before failing honestly."""
         payload = {"prompt": graph, "client_id": client_id}
-        for attempt in range(self._submit_retries):
+        boot_attempts = 0
+        connect_attempts = 0
+        while True:
             try:
                 resp = self._http("POST", f"{self.base}/prompt", payload,
                                   timeout=self._request_timeout_s)
@@ -589,7 +597,8 @@ class ComfyWorkflowRunner:
                 if exc.code == 405:
                     # cold ai-dock boot: /prompt 405s until the service is
                     # ready — retry the whole window, then fail honestly.
-                    if attempt < self._submit_retries - 1:
+                    boot_attempts += 1
+                    if boot_attempts < self._submit_retries:
                         self._sleep(self._retry_sleep_s)
                         continue
                     return None, ("ComfyUI submit failed after "
@@ -597,16 +606,22 @@ class ComfyWorkflowRunner:
                                   "(405 cold-boot: service not ready)")
                 return None, (f"ComfyUI submit failed: HTTP {exc.code} "
                               f"({exc.reason if hasattr(exc, 'reason') else 'error'})")
-            except (urllib.error.URLError, OSError) as exc:
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+                connect_attempts += 1
+                if connect_attempts < self._connect_retries:
+                    self._sleep(self._connect_retry_sleep_s)
+                    continue
                 return None, (f"ComfyUI unreachable at {self.base} "
-                              f"(container down): {type(exc).__name__}: {exc}")
+                              f"(container down) after {self._connect_retries} "
+                              f"attempts: {type(exc).__name__}: {exc}")
             # A 200 whose body still carries the 405 boot error (some proxies
             # mask the status): treat it the same as a 405.
             if isinstance(resp, dict) and resp.get("prompt_id"):
                 return str(resp["prompt_id"]), ""
             body_text = json.dumps(resp) if not isinstance(resp, str) else resp
             if "405" in body_text:
-                if attempt < self._submit_retries - 1:
+                boot_attempts += 1
+                if boot_attempts < self._submit_retries:
                     self._sleep(self._retry_sleep_s)
                     continue
                 # final attempt with the masked-405 still present: mirror the
@@ -617,8 +632,6 @@ class ComfyWorkflowRunner:
                               "(405 cold-boot: service not ready)")
             return None, (f"ComfyUI submit failed: unexpected response "
                           f"{body_text[:300]}")
-        return None, ("ComfyUI submit failed after "
-                      f"{self._submit_retries} attempts (405 cold-boot)")
 
     def _collect_outputs(self, entry: dict, output_kind: str) -> list[dict]:
         """Collect a finished history entry's outputs for ``output_kind`` into

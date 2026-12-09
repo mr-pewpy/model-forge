@@ -56,7 +56,7 @@ def test_catalog_lists_eight_public_ids():
     ids = {e["id"] for e in payload["data"]}
     for mid in PUBLIC_IDS:
         assert mid in ids, mid
-    assert len(PUBLIC_IDS) == 8
+    assert len(PUBLIC_IDS) == 12
 
 
 def test_catalog_entry_shape_and_enrichment():

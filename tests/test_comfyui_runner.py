@@ -170,9 +170,11 @@ def test_collect_outputs_carries_fetchable_view_url():
 def test_registry_has_seven_lanes_with_expected_kinds():
     assert set(WORKFLOWS) == {
         "h3-t2v", "h3-i2v", "h3-r2v", "qwen-image-2.1",
-        "qwen-image-2.1-edit", "qwen-image-2.1-cutout", "moss-image",
+        "qwen-image-2.1-uncensored", "qwen-image-2.1-edit",
+        "qwen-image-2.1-cutout", "z-image-turbo", "moss-image",
+        "wan22-t2v", "wan22-i2v",
     }
-    video = {"h3-t2v", "h3-i2v", "h3-r2v"}
+    video = {"h3-t2v", "h3-i2v", "h3-r2v", "wan22-t2v", "wan22-i2v"}
     for wid, cfg in WORKFLOWS.items():
         assert isinstance(cfg, WorkflowCfg)
         assert cfg.workflow_id == wid
@@ -300,14 +302,14 @@ def test_submit_405_exhaustion_is_ok_false():
 
 def test_connection_refused_is_honest_no_retry():
     http = FakeHTTP()
-    http.prompt_script = [("exc", urllib.error.URLError("connection refused"))]
+    http.prompt_script = [("exc", urllib.error.URLError("connection refused"))] * 10
     sleep = FakeSleep()
     r = make_runner(http, sleep)
     res = r.run("moss-image", {"prompt": "x"}, assets_dir="/tmp/a", job_id="j")
     assert res["ok"] is False
     assert "container down" in res["reason"] and "unreachable" in res["reason"]
-    assert sleep.sleeps == []                    # down != booting: no retry
-    assert len(http.calls_to("/prompt")) == 1
+    assert len(sleep.sleeps) == 9                # 10 bounded attempts -> 9 sleeps
+    assert len(http.calls_to("/prompt")) == 10
 
 
 # --- upload normalisation --------------------------------------------------

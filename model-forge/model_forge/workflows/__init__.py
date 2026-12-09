@@ -140,6 +140,61 @@ WORKFLOWS: dict[str, WorkflowCfg] = {
             "height": {"node": "6", "field": "height"},
         },
     ),
+    "qwen-image-2.1-uncensored": WorkflowCfg(
+        workflow_id="qwen-image-2.1-uncensored",
+        template="qwen21_t2i_nope.json",
+        output_kind="image",
+        param_map={
+            "prompt": {"node": "5", "field": "prompt"},
+            "seed": {"node": "8", "field": "seed"},
+            "steps": {"node": "8", "field": "steps"},
+            "cfg": {"node": "8", "field": "cfg"},
+            "width": {"node": "7", "field": "width"},
+            "height": {"node": "7", "field": "height"},
+        },
+    ),
+    "z-image-turbo": WorkflowCfg(
+        workflow_id="z-image-turbo",
+        template="z_image_turbo_t2i.json",
+        output_kind="image",
+        param_map={
+            "prompt": {"node": "5", "field": "text"},
+            "seed": {"node": "8", "field": "seed"},
+            "steps": {"node": "8", "field": "steps"},
+            "cfg": {"node": "8", "field": "cfg"},
+            "width": {"node": "7", "field": "width"},
+            "height": {"node": "7", "field": "height"},
+        },
+    ),
+    "wan22-t2v": WorkflowCfg(
+        workflow_id="wan22-t2v",
+        template="wan22_rapid_t2v.json",
+        output_kind="video",
+        param_map={
+            "prompt": {"node": "3", "field": "text"},
+            "seed": {"node": "6", "field": "seed"},
+            "steps": {"node": "6", "field": "steps"},
+            "cfg": {"node": "6", "field": "cfg"},
+            "width": {"node": "5", "field": "width"},
+            "height": {"node": "5", "field": "height"},
+            "length": {"node": "5", "field": "length"},
+        },
+    ),
+    "wan22-i2v": WorkflowCfg(
+        workflow_id="wan22-i2v",
+        template="wan22_rapid_i2v.json",
+        output_kind="video",
+        param_map={
+            "prompt": {"node": "3", "field": "text"},
+            "seed": {"node": "7", "field": "seed"},
+            "steps": {"node": "7", "field": "steps"},
+            "cfg": {"node": "7", "field": "cfg"},
+            "width": {"node": "6", "field": "width"},
+            "height": {"node": "6", "field": "height"},
+            "length": {"node": "6", "field": "length"},
+            "image": {"node": "5", "field": "image"},
+        },
+    ),
 }
 
 

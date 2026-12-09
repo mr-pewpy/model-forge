@@ -504,14 +504,14 @@ _ENGINE_INSTALLERS = {
                "runs nothing"]),
     "strata": _installer_entry(
         "strata", vendor="Strata", kind="script",
-        url=("https://github.com/Niko1221/Strata/releases/download/v0.2.15/"
+        url=("https://github.com/Niko1221/Strata/releases/download/v0.2.29/"
              "install.sh"),
-        sha256="1fcfbab133880249b7a6eaefb643f25b29a9b8f45624d2d8673e35948c329eda",
+        sha256="d67f9fb21904dad2f19909452e67b9ba7f0fc93454b9447c3a02b91fc0002e4",
         runner="sh",
-        steps=["download the Strata v0.2.15 release install script and verify "
+        steps=["download the Strata v0.2.29 release install script and verify "
                "its SHA-256 (https://github.com/Niko1221/Strata/releases/"
-               "download/v0.2.15/install.sh, "
-               "1fcfbab133880249b7a6eaefb643f25b29a9b8f45624d2d8673e35948c329eda)",
+               "download/v0.2.29/install.sh, "
+               "d67f9fb21904dad2f19909452e67b9ba7f0fc93454b9447c3a02b91fc0002e4)",
                "run the verified local copy with sh — a checksum mismatch "
                "runs nothing"]),
     "maya": _installer_entry(
@@ -2612,6 +2612,34 @@ def _engine_install_action(args: dict) -> dict:
     so nothing runs without explicit approval. The command is never
     model-supplied: it comes only from the approved-installer catalog."""
     engine_id = str(args.get("engine") or "").strip()
+    target_id = str(args.get("target") or "").strip()
+    if target_id and target_id != "local":
+        target = get_target(target_id)
+        if target is None:
+            return {"ok": False, "error": f"unknown target: {target_id}"}
+        plan = engine_install_plan(engine_id)
+        if not plan.get("ok"):
+            return plan
+        spec = _installer_for(engine_id) or {}
+        return {
+            "ok": True,
+            "action": "run_on_target",
+            "executed": False,
+            "executes": False,
+            "engine": plan.get("engine") or engine_id,
+            "target": target.id,
+            "target_label": target.label,
+            "target_base_url": target.base_url,
+            "url": spec.get("url") or spec.get("repo") or "",
+            "sha256": spec.get("sha256") or spec.get("commit") or "",
+            "pipeline": plan.get("pipeline", ""),
+            "steps": plan.get("steps", []),
+            "detail": (
+                f"engine_install runs locally only — run the pinned "
+                f"{plan.get('engine') or engine_id} installer directly on "
+                f"target {target.label!r} ({target.base_url})"
+            ),
+        }
     plan = engine_install_plan(engine_id)
     if args.get("execute") is not True:
         plan["executed"] = False
@@ -3405,6 +3433,125 @@ def _poll_local_media_job(args: dict, target) -> dict:
     return out
 
 
+def _generate_media_remote_video(args: dict, target) -> dict:
+    """Submit or poll a video generation job on a remote Model Forge facade
+    (POST /v1/videos, GET /v1/videos/{id}, GET /v1/videos/{id}/content)."""
+    base = str(target.base_url or "").rstrip("/")
+    root = base[:-3] if base.endswith("/v1") else base
+    if not root:
+        return {
+            "ok": False, "action": "remote_video_failed",
+            "detail": "remote target has no base_url for /v1/videos",
+        }
+    job_id = str(args.get("job_id") or "").strip()
+    if job_id:
+        if not _JOB_TOKEN_RE.fullmatch(job_id):
+            return {
+                "ok": False, "action": "invalid_job_id",
+                "error": "job_id must be 1-128 ASCII letters, digits, '_' or '-' "
+                         f"(got {job_id!r})",
+            }
+        quoted = urllib.parse.quote(job_id, safe="")
+        try:
+            req = urllib.request.Request(f"{root}/v1/videos/{quoted}", method="GET")
+            with urllib.request.urlopen(req, timeout=30.0) as resp:
+                job = json.loads(resp.read().decode("utf-8", "replace"))
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False, "action": "remote_video_failed",
+                "error": f"{type(exc).__name__}: {exc}",
+                "detail": "failed to poll remote video job via GET /v1/videos/{job_id}; "
+                          "verify the target facade is reachable",
+            }
+        status = str(job.get("status") or "")
+        out = {
+            "ok": status not in ("failed", "cancelled"),
+            "job_id": job_id,
+            "status": status,
+            "model": str(job.get("model") or ""),
+            "target": target.id,
+            "job": job,
+        }
+        if status in ("completed", "succeeded"):
+            content_url = f"{root}/v1/videos/{quoted}/content"
+            target_host = urllib.parse.urlparse(root).netloc
+            content_host = urllib.parse.urlparse(content_url).netloc
+            if content_host != target_host:
+                return {
+                    "ok": False, "action": "remote_video_failed",
+                    "error": "refused cross-origin video content download",
+                }
+            try:
+                creq = urllib.request.Request(content_url, method="GET")
+                with urllib.request.urlopen(creq, timeout=120.0) as cresp:
+                    raw = cresp.read()
+                out_dir = os.path.join(
+                    os.environ.get("TMPDIR") or "/tmp",
+                    "model-forge-outputs",
+                )
+                os.makedirs(out_dir, exist_ok=True)
+                out_path = os.path.join(out_dir, f"{job_id}.mp4")
+                with open(out_path, "wb") as fh:
+                    fh.write(raw)
+                out["path"] = out_path
+                out["bytes"] = len(raw)
+            except Exception as exc:  # noqa: BLE001
+                out["ok"] = False
+                out["action"] = "remote_video_failed"
+                out["error"] = f"{type(exc).__name__}: {exc}"
+        return out
+
+    prompt = str(args.get("prompt") or "").strip()
+    model = str(args.get("model") or "").strip()
+    if not prompt:
+        return {
+            "ok": False, "action": "needs_args",
+            "detail": "video generation requires a prompt (and optional model, "
+                      "e.g. gen/wan22-t2v or gen/h3-t2v)",
+        }
+    body: dict = {"prompt": prompt}
+    if model:
+        body["model"] = model
+    if args.get("image"):
+        try:
+            body["image_url"] = _as_data_url(str(args["image"]).strip())
+        except ValueError as exc:
+            return {"ok": False, "action": "invalid_image", "error": str(exc)}
+    if args.get("seconds") is not None:
+        body["seconds"] = str(args["seconds"])
+    try:
+        req = urllib.request.Request(
+            f"{root}/v1/videos",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60.0) as resp:
+            job = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False, "action": "remote_video_failed",
+            "error": f"{type(exc).__name__}: {exc}",
+            "detail": "remote video submission failed — video lanes run through "
+                      "the Model Forge facade video job API (POST /v1/videos); "
+                      "verify the target facade is reachable and serving /v1/videos",
+        }
+    jid = str(job.get("id") or "")
+    status = str(job.get("status") or "queued")
+    return {
+        "ok": bool(jid),
+        "job_id": jid,
+        "status": status,
+        "model": str(job.get("model") or model),
+        "target": target.id,
+        "poll_hint": (
+            f"Poll with model_forge_generate_media(modality='video', "
+            f"target={target.id!r}, job_id={jid!r})"
+        ),
+        "job": job,
+    }
+
+
 def model_forge_generate_media(args: dict | None = None, **kwargs) -> str:
     """Generate media through a compute target. 3d/music/sfx ride the target's
     media-gateway endpoint; image/video run through the local ComfyUI workflow
@@ -3429,13 +3576,7 @@ def model_forge_generate_media(args: dict | None = None, **kwargs) -> str:
         if runner is not None and modality in ("image", "video"):
             return _dump(_generate_media_local(args, target, modality, runner))
         if modality == "video":
-            return _dump({
-                "ok": False, "action": "no_local_runner",
-                "detail": "video lanes run through the Model Forge facade "
-                          "video job API (POST /v1/videos); point the "
-                          "model-forge-video provider at the facade endpoint, "
-                          "or run this tool on a local target with ComfyUI "
-                          "detected"})
+            return _dump(_generate_media_remote_video(args, target))
         plan = media_plan(modality, target.base_url)
         if not plan.get("ok"):
             return _dump(plan)

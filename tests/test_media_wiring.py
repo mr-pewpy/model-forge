@@ -349,7 +349,7 @@ def test_generate_media_remote_video_is_facade_hint(tmp_path, monkeypatch):
     out = json.loads(tools.model_forge_generate_media(
         {"modality": "video", "target": "gpu-box", "model": "gen/h3-t2v",
          "prompt": "x"}))
-    assert out["ok"] is False and out["action"] == "no_local_runner"
+    assert out["ok"] is False and out["action"] == "remote_video_failed"
     assert "/v1/videos" in out["detail"]
 
 

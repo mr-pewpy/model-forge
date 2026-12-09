@@ -104,6 +104,15 @@ CURATED_CHAT_VISION = (
         "note": "Small vision sidecar; any OpenAI-compatible multimodal "
                 "server works.",
     },
+    {
+        "id": "qwen4-35b-a3b",
+        "name": "Qwen4-35B-A3B (MoE, Strata)",
+        "modality": "chat",
+        "engines": ("strata", "vllm", "llama.cpp"),
+        "served_ids": ("qwen4-35b-a3b",),
+        "note": "35B-A3B MoE chat model; fits single 24 GB GPU via Strata MoE "
+                "offloading or quantized GGUF.",
+    },
 )
 
 CURATED_IDS = tuple(row["id"] for row in CURATED_CHAT_VISION)
@@ -114,6 +123,7 @@ CURATED_IDS = tuple(row["id"] for row in CURATED_CHAT_VISION)
 # else stays OMITTED — unknown, not False.
 MODEL_CAPABILITIES = {
     "qwen3.8-flash-next": {},
+    "qwen4-35b-a3b": {},
     "deepseek-v4.1-flash": {},
     "deepseek-v4.1-flash-1017": {},
     "deepseek-maya-s": {},
