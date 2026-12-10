@@ -347,6 +347,8 @@ _ENV_TO_FIELD = {
     "GEN_ARGS_BY_WORKFLOW": "gen_args_by_workflow",
     "MIN_REASONING_MAX_TOKENS": "min_reasoning_max_tokens",
     "GEN_GPU_DEVICE": "gen_gpu_device",
+    "COMFY_MODELS_DIR": "comfy_models_dir",
+    "ADVERTISE_LEGACY_ALIASES": "advertise_legacy_aliases",
 }
 
 # The fields a file or an explicit override may set: exactly those reachable
@@ -454,6 +456,9 @@ def resolve_settings(env: dict | None = None, config_file: str | None = None,
         if not isinstance(parsed_map, dict):
             raise ValueError("GEN_ARGS_BY_WORKFLOW must be a JSON object")
         field_kwargs["gen_args_by_workflow"] = {str(k): str(v) for k, v in parsed_map.items()}
+    if "advertise_legacy_aliases" in field_kwargs and not isinstance(field_kwargs["advertise_legacy_aliases"], bool):
+        raw_bool = str(field_kwargs["advertise_legacy_aliases"]).strip().lower()
+        field_kwargs["advertise_legacy_aliases"] = raw_bool not in ("0", "false", "no", "off", "")
     try:
         port_int = int(str(resolved_port))
     except (TypeError, ValueError):

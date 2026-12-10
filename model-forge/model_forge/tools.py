@@ -221,6 +221,80 @@ def merge_custom_provider_entry(entry: dict, providers, *,
     return out, merged
 
 
+_NON_CHAT_MODALITIES = frozenset({
+    "image", "image_edit", "video", "3d", "music", "sfx", "audio", "ocr",
+})
+_NON_CHAT_PREFIXES = ("gen/", "ocr/")
+
+
+def _is_chat_model_id(mid: str, meta: dict | None = None) -> bool:
+    """Return True when *mid* is a chat-capable model id (not gen/*, ocr/*, or media)."""
+    s = str(mid or "").strip()
+    if not s or s.startswith(_NON_CHAT_PREFIXES):
+        return False
+    if isinstance(meta, dict):
+        modality = str(meta.get("modality") or "").strip().lower()
+        if modality in _NON_CHAT_MODALITIES:
+            return False
+        out_kind = str(meta.get("output_kind") or meta.get("kind") or "").strip().lower()
+        if out_kind in _NON_CHAT_MODALITIES:
+            return False
+    return True
+
+
+def sync_legacy_providers(cfg: dict, *, base_url: str,
+                          live_models: dict[str, dict],
+                          default_model: str) -> list[str]:
+    """Prune stale models and update ``default_model`` on any legacy
+    ``cfg['providers'][key]`` entry whose ``base_url`` / ``api`` matches
+    *base_url* (slash-normalized). Returns the list of synced provider keys."""
+    providers = cfg.get("providers")
+    if not isinstance(providers, dict):
+        return []
+    target_base = str(base_url or "").strip().rstrip("/").lower()
+    if not target_base:
+        return []
+    synced: list[str] = []
+    for key, row in providers.items():
+        if not isinstance(row, dict):
+            continue
+        r_base = str(row.get("base_url") or row.get("api") or row.get("url") or "").strip().rstrip("/").lower()
+        if not r_base or r_base != target_base:
+            continue
+        prev_model = str(row.get("default_model") or row.get("model") or "").strip()
+        row["models"] = {str(k): (dict(v) if isinstance(v, dict) else {})
+                         for k, v in (live_models or {}).items()}
+        if default_model:
+            row["default_model"] = default_model
+            if "model" in row:
+                row["model"] = default_model
+            if prev_model and prev_model != default_model:
+                eb = row.get("extra_body")
+                if isinstance(eb, dict) and "chat_template_kwargs" in eb:
+                    eb = dict(eb)
+                    eb.pop("chat_template_kwargs", None)
+                    if eb:
+                        row["extra_body"] = eb
+                    else:
+                        row.pop("extra_body", None)
+        synced.append(str(key))
+    return synced
+
+
+def sync_legacy_providers_in_config(*, base_url: str,
+                                    live_models: dict[str, dict],
+                                    default_model: str) -> list[str]:
+    """Load config.yaml, sync matching legacy ``providers:`` entries, and save."""
+    from hermes_cli.config import load_config, save_config
+    cfg = load_config()
+    synced = sync_legacy_providers(
+        cfg, base_url=base_url, live_models=live_models,
+        default_model=default_model)
+    if synced:
+        save_config(cfg)
+    return synced
+
+
 def write_custom_provider_entry(entry: dict, *, prune_models: bool = False,
                                 default_model: str = "") -> dict:
     """Register the entry in config.yaml's ``custom_providers`` list (the
@@ -1598,11 +1672,25 @@ def _facade_plan_surfaces(plan: dict, *, providers, loader=None) -> dict:
     discovered_models: list[str] = []
     try:
         refreshed = (loader or _fetch_facade_models)(base_v1)
-        for mid in refreshed:
-            cid = resolve(str(mid))
-            if cid:
-                discovered_models.append(cid)
-                cp_entry["models"].setdefault(cid, {})
+        for item in refreshed:
+            if isinstance(item, dict):
+                mid = item.get("id")
+                meta = item
+            else:
+                mid = item
+                meta = None
+            raw_mid = str(mid or "").strip()
+            if not raw_mid:
+                continue
+            if raw_mid != model and not _is_chat_model_id(raw_mid, meta):
+                continue
+            cid = resolve(raw_mid)
+            if not cid:
+                continue
+            if cid != model and not _is_chat_model_id(cid, meta):
+                continue
+            discovered_models.append(cid)
+            cp_entry["models"].setdefault(cid, {})
     except Exception as exc:  # noqa: BLE001 — fail soft, honest note
         note = (f"models not refreshed from {base_v1}/models: "
                 f"{type(exc).__name__}: {exc}; the custom_providers entry "
@@ -3422,6 +3510,16 @@ def model_forge_activate(args: dict | None = None, **kwargs) -> str:
                         except Exception as exc:  # noqa: BLE001 — honest state
                             plan["auxiliary_vision"]["applied"] = False
                             plan["auxiliary_vision"]["error"] = \
+                                f"{type(exc).__name__}: {exc}"
+                        try:
+                            plan["legacy_providers_synced"] = \
+                                sync_legacy_providers_in_config(
+                                    base_url=plan["base_url"],
+                                    live_models=plan["custom_provider"]["entry"].get("models") or {},
+                                    default_model=plan["model"])
+                        except Exception as exc:  # noqa: BLE001 — fail soft
+                            plan["legacy_providers_synced"] = []
+                            plan["legacy_providers_error"] = \
                                 f"{type(exc).__name__}: {exc}"
                         plan["config_writes"] = [
                             {"key": "custom_providers",

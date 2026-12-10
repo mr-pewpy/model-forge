@@ -251,6 +251,80 @@ def load_template(wf: WorkflowCfg) -> dict:
     return load_template_json(wf)
 
 
+_LOADER_WEIGHT_RULES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "UNETLoader": (("unet_name",), ("diffusion_models",)),
+    "DiffusionModelLoader": (("unet_name",), ("diffusion_models",)),
+    "CLIPLoader": (("clip_name",), ("text_encoders", "clip")),
+    "DualCLIPLoader": (("clip_name1", "clip_name2"), ("text_encoders", "clip")),
+    "TripleCLIPLoader": (("clip_name1", "clip_name2", "clip_name3"), ("text_encoders", "clip")),
+    "VAELoader": (("vae_name",), ("vae",)),
+    "LoraLoader": (("lora_name",), ("loras",)),
+    "LoraLoaderModelOnly": (("lora_name",), ("loras",)),
+    "CheckpointLoaderSimple": (("ckpt_name",), ("checkpoints",)),
+    "CLIPVisionLoader": (("clip_name",), ("clip_vision",)),
+    "UpscaleModelLoader": (("model_name",), ("upscale_models", "latent_upscale_models")),
+    "LatentUpscaleModelLoader": (("model_name",), ("latent_upscale_models", "upscale_models")),
+}
+
+_BUILTIN_WEIGHT_VALUES = frozenset({"pixel_space"})
+
+
+def workflow_weights_present(
+    wf_cfg: WorkflowCfg, models_dir: str | Path
+) -> tuple[bool, list[str]]:
+    """Return ``(all_present, missing_filenames)`` for a ComfyUI workflow.
+
+    Scans all loader nodes in the workflow template JSON and verifies that each
+    referenced weight file exists under ``models_dir`` and has ``size > 0``
+    (following symlinks).
+    """
+    try:
+        raw = load_template(wf_cfg)
+    except Exception:
+        return False, [f"template:{wf_cfg.template}"]
+
+    nodes_map = raw.get("nodes") if isinstance(raw, dict) and isinstance(raw.get("nodes"), dict) else raw
+    if not isinstance(nodes_map, dict):
+        return True, []
+
+    base = Path(models_dir)
+    missing: list[str] = []
+    seen_missing: set[str] = set()
+
+    for node in nodes_map.values():
+        if not isinstance(node, dict):
+            continue
+        cls = str(node.get("class_type") or "")
+        rule = _LOADER_WEIGHT_RULES.get(cls)
+        if rule is None:
+            continue
+        input_keys, subdirs = rule
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        for key in input_keys:
+            val = inputs.get(key)
+            if not isinstance(val, str):
+                continue
+            fname = val.strip()
+            if not fname or fname in _BUILTIN_WEIGHT_VALUES:
+                continue
+            found = False
+            for sub in subdirs:
+                candidate = base / sub / fname
+                try:
+                    if candidate.exists() and candidate.stat().st_size > 0:
+                        found = True
+                        break
+                except OSError:
+                    continue
+            if not found and fname not in seen_missing:
+                seen_missing.add(fname)
+                missing.append(fname)
+
+    return len(missing) == 0, missing
+
+
 def _resolve_external_template(extra_dir: Path, tpl_name: str) -> str:
     """Resolve ``tpl_name`` inside ``extra_dir``, rejecting path traversal."""
     root = extra_dir.resolve()

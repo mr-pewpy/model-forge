@@ -931,9 +931,8 @@ def test_providers_fetch_models_curated_plus_live(monkeypatch):
     monkeypatch.setattr(mod, "_probe_served_models",
                         lambda root, timeout=8.0: served.get(root))
     got = profile.fetch_models()
-    # curated chat/vision first, then live engine-served listings, deduped
-    assert got[:len(mod.CURATED_IDS)] == list(mod.CURATED_IDS)
-    assert "extra-live-model" in got
+    # live chat-capable engine-served listings only (no uninstalled CURATED_IDS prepended)
+    assert got == ["minicpm-v-4.6", "extra-live-model"]
     assert got.count("minicpm-v-4.6") == 1
     # a caller-passed endpoint joins the probe set (the /model picker's
     # current custom endpoint)

@@ -73,3 +73,19 @@ Every item from the initial architectural roadmap plus Finding #10 was implement
 - **Finding #10 — Settings-declared `targets_json` editing/removal (`targets.py`):** Uses blessed `hermes_cli.config` helpers to edit/remove settings-declared targets cleanly.
 
 **Final Verification:** **958 passed** (`pytest -q`), **5/5** `hermes plugins validate`, **3/3** desktop JS smoke checks.
+
+---
+
+## 6. v2.1.1 Follow-Up: Live Model Picker Accuracy & Weight-Presence Filtering
+
+- **Fix #1 — Weight-presence filtering + modality tags + legacy alias toggle (`workflows/__init__.py`, `facade.py`, `serve.py`):**
+  - Added `workflow_weights_present(wf_cfg, models_dir)` scanning ComfyUI loader nodes against `COMFY_MODELS_DIR` (following symlinks, requiring `size > 0`).
+  - Every `/v1/models` row now carries an explicit `modality` (`"chat"`, `"image"`, or `"video"`). When `COMFY_MODELS_DIR` is configured, workflows with missing weights (and their aliases) are omitted from `/v1/models` and reported under `/health`'s `facade.available_workflows` / `facade.unavailable_workflows`.
+  - Added `ADVERTISE_LEGACY_ALIASES` (`bool`, default `True`); setting `false` advertises only canonical on-disk models.
+- **Fix #2 — Live `picker_catalog(force_refresh)` + chat-only filtering (`model-forge-providers/__init__.py`):**
+  - `_probe_served_models()` strips trailing `/v1` before probing `/v1/models` and filters out `gen/*`, `ocr/*`, and non-chat modalities.
+  - `ModelForgeCatalogProfile` and `strata`/`maya` profiles expose `relay_aware_catalog=True` and live 30 s-cached `picker_catalog(force_refresh)` returning ONLY live chat-capable model IDs when an endpoint answers (falling back to `fallback_models` only when unreachable).
+- **Fix #3 — Chat-only filtering + legacy `providers:` sync (`tools.py`):**
+  - `model_forge_activate(facade=True)` filters `custom_providers[].models` to chat-capable models only and syncs matching legacy `providers:` entries (e.g., `providers.vllm`), pruning retired models and stale `extra_body.chat_template_kwargs`.
+
+**v2.1.1 Verification:** **963 passed** (`pytest -q`), **5/5** `hermes plugins validate`, **3/3** desktop JS smoke checks; live `/v1/models` advertises only the 5 on-disk models (`1` chat + `4` gen) with accurate `modality`, and `provider_model_ids("model-forge", force_refresh=True)` returns `['SC117/Qwen4-35B-A3B-abliterated']`.

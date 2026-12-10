@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.request
 
 from providers import register_provider
@@ -289,13 +290,44 @@ def known_endpoints(config=None) -> list[str]:
     return deduped
 
 
-def _probe_served_models(root, timeout: float = 8.0) -> list[str] | None:
+_NON_CHAT_MODALITIES = frozenset({
+    "image", "image_edit", "video", "3d", "music", "sfx", "audio", "ocr",
+})
+_NON_CHAT_PREFIXES = ("gen/", "ocr/")
+
+
+def _is_chat_model_row(mid: str, row: dict | None = None) -> bool:
+    """True when a /v1/models row represents a chat-capable model (not gen/* or media)."""
+    if not mid or mid.startswith(_NON_CHAT_PREFIXES):
+        return False
+    if isinstance(row, dict):
+        modality = str(row.get("modality") or "").strip().lower()
+        if modality in _NON_CHAT_MODALITIES:
+            return False
+        out_kind = str(row.get("output_kind") or row.get("kind") or "").strip().lower()
+        if out_kind in _NON_CHAT_MODALITIES:
+            return False
+    return True
+
+
+def _strip_v1_root(root: str) -> str:
+    """Normalize an endpoint URL by stripping trailing slashes and a trailing ``/v1``."""
+    cleaned = str(root or "").strip().rstrip("/")
+    if cleaned.lower().endswith("/v1"):
+        cleaned = cleaned[:-3].rstrip("/")
+    return cleaned
+
+
+def _probe_served_models(root, timeout: float = 8.0, *,
+                         chat_only: bool = True) -> list[str] | None:
     """Live served model ids at an engine root (``{root}/v1/models``, then
-    ``{root}/models``). ``None`` when nothing answers — never raises."""
-    root = str(root or "").strip().rstrip("/")
-    if not root:
+    ``{root}/models``). Strips any trailing ``/v1`` first so ``.../v1`` probes
+    ``.../v1/models`` directly. Filters out non-chat media/gen lanes when
+    ``chat_only=True``. ``None`` when nothing answers — never raises."""
+    base = _strip_v1_root(root)
+    if not base:
         return None
-    for url in (root + "/v1/models", root + "/models"):
+    for url in (base + "/v1/models", base + "/models"):
         try:
             with urllib.request.urlopen(url, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
@@ -303,22 +335,39 @@ def _probe_served_models(root, timeout: float = 8.0) -> list[str] | None:
                 else (data.get("data") or data.get("models") or [])
             ids = []
             for item in items:
-                mid = item.get("id") if isinstance(item, dict) else item
-                if isinstance(mid, str) and mid.strip():
-                    ids.append(mid.strip())
+                if isinstance(item, dict):
+                    mid = item.get("id")
+                    row = item
+                else:
+                    mid = item
+                    row = None
+                if not isinstance(mid, str) or not mid.strip():
+                    continue
+                mid = mid.strip()
+                if chat_only and not _is_chat_model_row(mid, row):
+                    continue
+                if mid not in ids:
+                    ids.append(mid)
             return ids
         except Exception:  # noqa: BLE001 — probe is advisory, fail soft
             continue
     return None
 
 
-def served_model_ids(endpoints, timeout: float = 8.0) -> tuple[list[str], bool]:
+def served_model_ids(endpoints, timeout: float = 8.0, *,
+                     chat_only: bool = True) -> tuple[list[str], bool]:
     """(union of live served ids across *endpoints*, whether any endpoint
     answered). Fail-soft: an unreachable engine is just not listed."""
     live: list[str] = []
     answered = False
     for root in endpoints or ():
-        ids = _probe_served_models(root, timeout=timeout)
+        try:
+            ids = _probe_served_models(root, timeout=timeout, chat_only=chat_only)
+        except TypeError:
+            # Backward compatibility for tests monkeypatching a 2-arg lambda
+            ids = _probe_served_models(root, timeout=timeout)
+            if isinstance(ids, list) and chat_only:
+                ids = [m for m in ids if _is_chat_model_row(m)]
         if ids is None:
             continue
         answered = True
@@ -440,14 +489,30 @@ def _bind_setup_flow(engine: str):
 
 # --- profiles ---------------------------------------------------------------
 
+_PICKER_CACHE_TTL_S = 30.0
+
+
 class ModelForgeCatalogProfile(ProviderProfile):
-    """The Model Forge catalog row: curated chat/vision models plus live
-    engine-served listings when an engine endpoint is detectable."""
+    """The Model Forge catalog row: live chat-capable engine-served listings
+    when an endpoint is detectable, falling back to ``fallback_models`` only
+    when no endpoint answers."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._catalog_cache: list[str] | None = None
+        self._catalog_cache_ts: float = -1e9
+        self.relay_aware_catalog = True
+        self.picker_catalog = self._picker_catalog
+
+    def invalidate_catalog_cache(self) -> None:
+        self._catalog_cache = None
+        self._catalog_cache_ts = -1e9
 
     def fetch_models(self, *, api_key=None, base_url=None, timeout=8.0):
-        """Curated-first merged listing when an endpoint answers; ``None``
-        when nothing is detectable or every probe fails, so pickers fall
-        back to ``fallback_models`` (honest state, never a guessed list)."""
+        """Live chat-only model ids when an endpoint answers with >=1 chat
+        model; ``None`` when nothing is detectable or every probe fails, so
+        pickers fall back to ``fallback_models`` (honest state, never a
+        guessed list)."""
         endpoints: list[str] = []
         if base_url:
             endpoints.append(str(base_url).strip())
@@ -456,14 +521,75 @@ class ModelForgeCatalogProfile(ProviderProfile):
                 endpoints.append(url)
         if not endpoints:
             return None
-        live, answered = served_model_ids(endpoints, timeout=timeout)
-        if not answered:
+        live, answered = served_model_ids(endpoints, timeout=timeout, chat_only=True)
+        if not answered or not live:
             return None
-        out = list(CURATED_IDS)
-        for mid in live:
-            if mid not in out:
-                out.append(mid)
-        return out
+        return live
+
+    def _picker_catalog(self, force_refresh: bool = False, *,
+                        timeout: float = 8.0) -> list[str] | None:
+        """Live chat-only picker listing with a short 30s TTL cache.
+
+        Returns ONLY live chat-capable model ids when an endpoint answers;
+        returns ``None`` when unreachable so Hermes core falls back to
+        ``fallback_models`` cleanly.
+        """
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self._catalog_cache is not None
+            and (now - self._catalog_cache_ts) < _PICKER_CACHE_TTL_S
+        ):
+            return list(self._catalog_cache)
+        live = self.fetch_models(timeout=timeout)
+        if live:
+            self._catalog_cache = list(live)
+            self._catalog_cache_ts = now
+            return list(live)
+        return None
+
+
+class _EngineCatalogProfile(ProviderProfile):
+    """Engine-specific profile (``strata`` / ``maya``) with live chat-only
+    ``picker_catalog`` probing its configured env URL + known endpoints."""
+
+    def __init__(self, *args, engine_env_var: str = "", **kwargs):
+        super().__init__(*args, **kwargs)
+        self._engine_env_var = engine_env_var
+        self._catalog_cache: list[str] | None = None
+        self._catalog_cache_ts: float = -1e9
+        self.relay_aware_catalog = True
+        self.picker_catalog = self._picker_catalog
+
+    def invalidate_catalog_cache(self) -> None:
+        self._catalog_cache = None
+        self._catalog_cache_ts = -1e9
+
+    def _picker_catalog(self, force_refresh: bool = False, *,
+                        timeout: float = 8.0) -> list[str] | None:
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self._catalog_cache is not None
+            and (now - self._catalog_cache_ts) < _PICKER_CACHE_TTL_S
+        ):
+            return list(self._catalog_cache)
+        endpoints: list[str] = []
+        if self._engine_env_var:
+            env_url = os.environ.get(self._engine_env_var, "").strip()
+            if env_url:
+                endpoints.append(env_url)
+        for url in known_endpoints():
+            if url not in endpoints:
+                endpoints.append(url)
+        if not endpoints:
+            return None
+        live, answered = served_model_ids(endpoints, timeout=timeout, chat_only=True)
+        if answered and live:
+            self._catalog_cache = list(live)
+            self._catalog_cache_ts = now
+            return list(live)
+        return None
 
 
 register_provider(ModelForgeCatalogProfile(
@@ -479,26 +605,28 @@ register_provider(ModelForgeCatalogProfile(
     model_setup_flow=model_forge_setup_flow,
 ))
 
-register_provider(ProviderProfile(
+register_provider(_EngineCatalogProfile(
     name="strata",
     display_name="Strata (local)",
     description="Strata — local MoE inference engine (OpenAI + Anthropic compatible)",
     supports_model_listing=False,
     supports_health_check=False,
     env_vars=("STRATA_API_KEY", "STRATA_BASE_URL"),
+    engine_env_var="STRATA_BASE_URL",
     fallback_models=("qwen3.8-flash-next", "deepseek-v4.1-flash"),
     model_aliases={"flash-next": "qwen3.8-flash-next"},
     model_capabilities=dict(MODEL_CAPABILITIES),
     model_setup_flow=_bind_setup_flow("strata"),
 ))
 
-register_provider(ProviderProfile(
+register_provider(_EngineCatalogProfile(
     name="maya",
     display_name="Project Maya (local)",
     description="Project Maya — GLM-5.3 / DeepSeek-V4.1 / MiniMax-M3.1 MoE engines on your own GPUs",
     supports_model_listing=False,
     supports_health_check=False,
     env_vars=("MAYA_API_KEY", "MAYA_BASE_URL"),
+    engine_env_var="MAYA_BASE_URL",
     fallback_models=("glm-5.3-flash", "deepseek-v4.1-flash-1017", "minimax-m3.1-flash"),
     model_aliases={"glm-flash": "glm-5.3-flash"},
     model_capabilities=dict(MODEL_CAPABILITIES),

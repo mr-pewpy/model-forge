@@ -58,9 +58,15 @@ from .aliases import DEFAULT_ALIASES, resolve
 logger = logging.getLogger(__name__)
 
 try:  # pragma: no cover
-    from .workflows import load_workflows as _load_workflows
+    from .workflows import (
+        load_templates as _load_templates,
+        load_workflows as _load_workflows,
+        workflow_weights_present as _workflow_weights_present,
+    )
 except Exception:  # pragma: no cover
+    _load_templates = None
     _load_workflows = None
+    _workflow_weights_present = None
 
 # The canonicalize-then-strip-'gen/' resolver is sibling B2's seam
 # (model_forge.aliases.workflow_id_for). It may not be on disk when this module
@@ -379,6 +385,9 @@ class FacadeConfig:
     min_reasoning_max_tokens: int = 0
     # P2.3: expected GPU device index for ComfyUI container ai-dock guard
     gen_gpu_device: str = ""
+    # v2.1.1: weight-presence filtering for ComfyUI workflows + alias advertisement
+    comfy_models_dir: str = ""
+    advertise_legacy_aliases: bool = True
 
     @classmethod
     def from_env(cls, **overrides) -> "FacadeConfig":
@@ -711,6 +720,9 @@ class FacadeService:
         self._hardware_probe = hardware_probe or (lambda: probe_local_hardware(self.config))
         self._hw_cache: dict | None = None
         self._hw_cache_ts: float = -1e9
+        # v2.1.1: workflow weight-presence cache (30s TTL)
+        self._wf_presence_cache: tuple[dict[str, str], list[str], dict[str, list[str]]] | None = None
+        self._wf_presence_cache_ts: float = -1e9
         # P2.2: reasoning-token truncation telemetry + per-thread response headers
         self._reasoning_truncated_count: int = 0
         self._last_warning: str = ""
@@ -736,42 +748,107 @@ class FacadeService:
 
     # -- catalog -------------------------------------------------------------
 
-    def catalog(self) -> dict:
-        """The /v1/models payload: 8 public ids enriched + one alias entry each.
+    def _resolve_available_gen_models(
+        self,
+    ) -> tuple[dict[str, str], list[str], dict[str, list[str]]]:
+        """Return ``(available_gen_models, available_workflow_ids, unavailable_map)``.
 
-        Alias entries carry ``alias_of`` pointing at the resolved canonical id so
-        a client that enumerates models still sees the legacy ids it pins, and
-        the enrichment fields are looked up under the canonical id (the broker's
-        "rewrite ids then enrich" order).
+        When ``config.comfy_models_dir`` is set and exists on disk, checks
+        weight presence for each workflow (cached 30s) and omits any workflow
+        with missing weights from ``available_gen_models``.
+        """
+        models_dir = str(self.config.comfy_models_dir or "").strip()
+        if (
+            not models_dir
+            or not Path(models_dir).is_dir()
+            or _workflow_weights_present is None
+        ):
+            all_wids = sorted(mid.removeprefix("gen/") for mid in self._gen_models)
+            return dict(self._gen_models), all_wids, {}
+
+        now = self._clock()
+        if (
+            self._wf_presence_cache is not None
+            and (now - self._wf_presence_cache_ts) < 30.0
+        ):
+            avail_gen, avail_wids, unavail = self._wf_presence_cache
+            return dict(avail_gen), list(avail_wids), dict(unavail)
+
+        wfs = self._workflows
+        if wfs is None and _load_templates is not None:
+            try:
+                wfs = _load_templates()
+            except Exception:
+                wfs = {}
+        wfs = wfs or {}
+
+        avail_gen: dict[str, str] = {}
+        avail_wids: list[str] = []
+        unavail: dict[str, list[str]] = {}
+        for mid, kind in self._gen_models.items():
+            wid = mid.removeprefix("gen/")
+            wf_cfg = wfs.get(wid)
+            if wf_cfg is None:
+                avail_gen[mid] = kind
+                avail_wids.append(wid)
+                continue
+            present, missing = _workflow_weights_present(wf_cfg, models_dir)
+            if present:
+                avail_gen[mid] = kind
+                avail_wids.append(wid)
+            else:
+                unavail[wid] = missing
+
+        self._wf_presence_cache = (dict(avail_gen), list(avail_wids), dict(unavail))
+        self._wf_presence_cache_ts = now
+        return avail_gen, avail_wids, unavail
+
+    def catalog(self) -> dict:
+        """The /v1/models payload: live canonical models enriched + optional aliases.
+
+        Every row carries an explicit ``modality`` (``"chat"``, ``"image"``,
+        or ``"video"``). When ``config.comfy_models_dir`` is configured and
+        exists, workflows with missing weights (and their aliases) are omitted.
+        When ``config.advertise_legacy_aliases`` is ``False``, legacy alias
+        rows are omitted from ``/v1/models``.
         """
         data: list[dict] = []
+        active_gen, _, _ = self._resolve_available_gen_models()
         chat_id = self.config.llm_canonical_id or CHAT_MODEL_ID
         chat_engine = self.config.chat_engine or _CHAT_ENGINE
         data.append(_enrich({"id": chat_id, "object": "model", "created": 0,
-                             "owned_by": chat_engine},
+                             "owned_by": chat_engine, "modality": "chat"},
                             meta=self.models.get(chat_id)))
-        for mid, kind in self._gen_models.items():
+        for mid, kind in active_gen.items():
             data.append(_enrich({"id": mid, "object": "model", "created": 0,
                                  "owned_by": "comfyui", "output_kind": kind,
-                                 "kind": kind},
+                                 "kind": kind, "modality": kind},
                                 meta=self.models.get(mid)))
-        for alias, target in self.aliases.items():
-            resolved_target = chat_id if target == CHAT_MODEL_ID else target
-            owned = (
-                chat_engine if resolved_target == chat_id
-                else ("comfyui" if resolved_target in self._gen_models else _owned_by(resolved_target))
-            )
-            entry = {"id": alias, "object": "model", "created": 0,
-                     "owned_by": owned, "alias_of": resolved_target}
-            # output_kind/kind live in GEN_MODELS, not MODELS_ADVERTISED, so a
-            # gen-lane alias must inherit them explicitly — otherwise a client
-            # routing on output_kind sees the alias as untyped (the canonical
-            # id it points at is advertised with a kind).
-            if resolved_target in self._gen_models:
-                kind = self._gen_models[resolved_target]
-                entry["output_kind"] = kind
-                entry["kind"] = kind
-            data.append(_enrich(entry, meta=self.models.get(resolved_target)))
+        if self.config.advertise_legacy_aliases:
+            for alias, target in self.aliases.items():
+                resolved_target = chat_id if target == CHAT_MODEL_ID else target
+                if resolved_target in self._gen_models and resolved_target not in active_gen:
+                    continue
+                owned = (
+                    chat_engine if resolved_target == chat_id
+                    else ("comfyui" if resolved_target in active_gen else _owned_by(resolved_target))
+                )
+                modality = (
+                    "chat" if resolved_target == chat_id
+                    else active_gen.get(resolved_target, "chat")
+                )
+                entry = {"id": alias, "object": "model", "created": 0,
+                         "owned_by": owned, "alias_of": resolved_target,
+                         "modality": modality}
+                # output_kind/kind live in GEN_MODELS, not MODELS_ADVERTISED, so a
+                # gen-lane alias must inherit them explicitly — otherwise a client
+                # routing on output_kind sees the alias as untyped (the canonical
+                # id it points at is advertised with a kind).
+                if resolved_target in active_gen:
+                    kind = active_gen[resolved_target]
+                    entry["output_kind"] = kind
+                    entry["kind"] = kind
+                data.append(_enrich(entry, meta=self.models.get(resolved_target)))
         return {"object": "list", "data": data}
 
     # -- health --------------------------------------------------------------
@@ -903,15 +980,19 @@ class FacadeService:
         try:
             from . import __version__ as pkg_version
         except Exception:
-            pkg_version = "2.1.0"
+            pkg_version = "2.1.1"
+
+        _, available_wfs, unavailable_wfs = self._resolve_available_gen_models()
 
         facade_info = {
             "identity": "model-forge-facade",
-            "version": str(pkg_version or "2.1.0"),
+            "version": str(pkg_version or "2.1.1"),
             "chat_engine": self.config.chat_engine or _CHAT_ENGINE,
             "chat_model": self.config.llm_canonical_id or CHAT_MODEL_ID,
             "gen_engine": _GEN_ENGINE,
             "capabilities": self._facade_capabilities(),
+            "available_workflows": available_wfs,
+            "unavailable_workflows": unavailable_wfs,
             "hardware": self._get_hardware(),
             "residency": self._residency_telemetry(mode, llm, comfy, comfy_args),
             "warnings": {
