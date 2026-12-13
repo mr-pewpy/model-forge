@@ -388,6 +388,8 @@ class FacadeConfig:
     # v2.1.1: weight-presence filtering for ComfyUI workflows + alias advertisement
     comfy_models_dir: str = ""
     advertise_legacy_aliases: bool = True
+    # v2.1.2: fallback context length when backend /v1/models is unavailable
+    chat_context_length: int = 0
 
     @classmethod
     def from_env(cls, **overrides) -> "FacadeConfig":
@@ -680,7 +682,8 @@ class FacadeService:
                  dispatch: Callable[[Callable[[], None]], None] | None = None,
                  sleep: Callable[[float], None] | None = None,
                  clock: Callable[[], float] | None = None,
-                 hardware_probe: Callable[[], dict] | None = None):
+                 hardware_probe: Callable[[], dict] | None = None,
+                 llm_meta_probe: Callable[[], dict] | None = None):
         self.config = config or FacadeConfig.from_env()
         self.aliases = dict(DEFAULT_ALIASES) if aliases is None else dict(aliases)
         self.models = dict(MODELS_ADVERTISED) if models_advertised is None else dict(models_advertised)
@@ -723,6 +726,11 @@ class FacadeService:
         # v2.1.1: workflow weight-presence cache (30s TTL)
         self._wf_presence_cache: tuple[dict[str, str], list[str], dict[str, list[str]]] | None = None
         self._wf_presence_cache_ts: float = -1e9
+        # v2.1.2: live chat backend metadata probe (max_model_len + input_modalities, 30s TTL)
+        self._llm_meta_probe = llm_meta_probe
+        self._llm_meta_cache: dict | None = None
+        self._llm_meta_cache_ts: float = -1e9
+        self._last_llm_meta: dict = {}
         # P2.2: reasoning-token truncation telemetry + per-thread response headers
         self._reasoning_truncated_count: int = 0
         self._last_warning: str = ""
@@ -803,6 +811,94 @@ class FacadeService:
         self._wf_presence_cache_ts = now
         return avail_gen, avail_wids, unavail
 
+    def _probe_llm_model_meta(self) -> dict:
+        """Fail-soft, 30s-cached probe of the chat backend's ``/v1/models`` for
+        ``max_model_len`` and ``input_modalities``.
+
+        Remembers the last successfully observed metadata in memory so even
+        while the chat backend is temporarily evicted for a ComfyUI job,
+        ``/v1/models`` still advertises the real context length (falling back
+        to ``config.chat_context_length`` when configured).
+        """
+        now = self._clock()
+        if self._llm_meta_cache is not None and (now - self._llm_meta_cache_ts) < 30.0:
+            return dict(self._llm_meta_cache)
+
+        raw = None
+        if self._llm_meta_probe is not None:
+            try:
+                raw = self._llm_meta_probe()
+            except Exception:
+                raw = None
+        else:
+            base = str(self.config.llm_base_url or "").strip().rstrip("/")
+            if base:
+                if not base.lower().endswith("/v1"):
+                    base = base + "/v1"
+                url = base + "/models"
+                headers: dict[str, str] = {"Accept": "application/json"}
+                if self.config.llm_api_key:
+                    headers["Authorization"] = f"Bearer {self.config.llm_api_key}"
+                req = urllib.request.Request(url, headers=headers, method="GET")
+                try:
+                    with urllib.request.urlopen(req, timeout=2.0) as resp:
+                        raw = json.loads(resp.read().decode("utf-8", "replace"))
+                except Exception:
+                    raw = None
+
+        live_ctx = 0
+        live_mods: list[str] = []
+        if isinstance(raw, dict):
+            row = None
+            data = raw.get("data")
+            if isinstance(data, list):
+                dict_rows = [r for r in data if isinstance(r, dict)]
+                served_id = str(self.config.llm_served_id or "").strip()
+                canonical_id = str(self.config.llm_canonical_id or "").strip()
+                for r in dict_rows:
+                    rid = str(r.get("id") or "").strip()
+                    if rid and (rid == served_id or rid == canonical_id):
+                        row = r
+                        break
+                if row is None and len(dict_rows) == 1:
+                    row = dict_rows[0]
+            else:
+                row = raw
+            if isinstance(row, dict):
+                for key in ("max_model_len", "context_length", "context_window", "n_ctx"):
+                    val = row.get(key)
+                    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                        live_ctx = val
+                        break
+                mods = row.get("input_modalities")
+                if isinstance(mods, (list, tuple)):
+                    live_mods = [
+                        str(m).strip().lower()
+                        for m in mods
+                        if isinstance(m, str) and m.strip()
+                    ]
+
+        if live_ctx > 0:
+            self._last_llm_meta["max_model_len"] = live_ctx
+        if live_mods:
+            self._last_llm_meta["input_modalities"] = list(live_mods)
+
+        ctx = live_ctx or int(self._last_llm_meta.get("max_model_len") or 0)
+        if ctx <= 0:
+            cfg_ctx = int(self.config.chat_context_length or 0)
+            if cfg_ctx > 0:
+                ctx = cfg_ctx
+        mods = live_mods or list(self._last_llm_meta.get("input_modalities") or ())
+
+        out: dict = {}
+        if ctx > 0:
+            out["max_model_len"] = ctx
+        if mods:
+            out["input_modalities"] = mods
+        self._llm_meta_cache = dict(out)
+        self._llm_meta_cache_ts = now
+        return out
+
     def catalog(self) -> dict:
         """The /v1/models payload: live canonical models enriched + optional aliases.
 
@@ -814,11 +910,20 @@ class FacadeService:
         """
         data: list[dict] = []
         active_gen, _, _ = self._resolve_available_gen_models()
+        llm_meta = self._probe_llm_model_meta()
+        chat_ctx = int(llm_meta.get("max_model_len") or 0)
+        chat_mods = list(llm_meta.get("input_modalities") or ())
         chat_id = self.config.llm_canonical_id or CHAT_MODEL_ID
         chat_engine = self.config.chat_engine or _CHAT_ENGINE
-        data.append(_enrich({"id": chat_id, "object": "model", "created": 0,
-                             "owned_by": chat_engine, "modality": "chat"},
-                            meta=self.models.get(chat_id)))
+        chat_row = _enrich({"id": chat_id, "object": "model", "created": 0,
+                            "owned_by": chat_engine, "modality": "chat"},
+                           meta=self.models.get(chat_id))
+        if chat_ctx > 0:
+            chat_row["max_model_len"] = chat_ctx
+            chat_row["context_length"] = chat_ctx
+        if chat_mods:
+            chat_row["input_modalities"] = list(chat_mods)
+        data.append(chat_row)
         for mid, kind in active_gen.items():
             data.append(_enrich({"id": mid, "object": "model", "created": 0,
                                  "owned_by": "comfyui", "output_kind": kind,
@@ -848,7 +953,14 @@ class FacadeService:
                     kind = active_gen[resolved_target]
                     entry["output_kind"] = kind
                     entry["kind"] = kind
-                data.append(_enrich(entry, meta=self.models.get(resolved_target)))
+                enriched = _enrich(entry, meta=self.models.get(resolved_target))
+                if resolved_target == chat_id:
+                    if chat_ctx > 0:
+                        enriched["max_model_len"] = chat_ctx
+                        enriched["context_length"] = chat_ctx
+                    if chat_mods:
+                        enriched["input_modalities"] = list(chat_mods)
+                data.append(enriched)
         return {"object": "list", "data": data}
 
     # -- health --------------------------------------------------------------
@@ -980,15 +1092,18 @@ class FacadeService:
         try:
             from . import __version__ as pkg_version
         except Exception:
-            pkg_version = "2.1.1"
+            pkg_version = "2.1.2"
 
         _, available_wfs, unavailable_wfs = self._resolve_available_gen_models()
+        llm_meta = self._probe_llm_model_meta()
+        chat_ctx = int(llm_meta.get("max_model_len") or 0)
 
         facade_info = {
             "identity": "model-forge-facade",
-            "version": str(pkg_version or "2.1.1"),
+            "version": str(pkg_version or "2.1.2"),
             "chat_engine": self.config.chat_engine or _CHAT_ENGINE,
             "chat_model": self.config.llm_canonical_id or CHAT_MODEL_ID,
+            "chat_context_length": chat_ctx if chat_ctx > 0 else None,
             "gen_engine": _GEN_ENGINE,
             "capabilities": self._facade_capabilities(),
             "available_workflows": available_wfs,

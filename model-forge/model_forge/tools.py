@@ -185,7 +185,12 @@ def merge_custom_provider_entry(entry: dict, providers, *,
         if merged is None and (same_name or same_route):
             row = dict(row)
             if prune_models:
-                row["models"] = _declared(entry.get("models"))
+                prev_declared = _declared(row.get("models"))
+                next_declared = _declared(entry.get("models"))
+                for mid, new_meta in next_declared.items():
+                    if mid in prev_declared and isinstance(prev_declared[mid], dict):
+                        next_declared[mid] = {**prev_declared[mid], **new_meta}
+                row["models"] = next_declared
                 if default_model:
                     prev_model = str(row.get("model") or "").strip()
                     row["model"] = default_model
@@ -201,7 +206,12 @@ def merge_custom_provider_entry(entry: dict, providers, *,
             else:
                 declared = _declared(row.get("models"))
                 for mid, meta in (entry.get("models") or {}).items():
-                    declared.setdefault(mid, dict(meta) if isinstance(meta, dict) else {})
+                    new_meta = dict(meta) if isinstance(meta, dict) else {}
+                    if mid in declared and isinstance(declared[mid], dict):
+                        if new_meta:
+                            declared[mid] = {**declared[mid], **new_meta}
+                    else:
+                        declared[mid] = new_meta
                 row["models"] = declared
             if same_name:
                 # The slug identity moved with its target: point it at the
@@ -1577,24 +1587,49 @@ def activation_plan(entry: ModelEntry, target: ComputeTarget,
 _FACADE_MODELS_TIMEOUT_S = 2.0
 
 
+def _extract_model_metadata(row: dict | None) -> dict:
+    """Extract Hermes ``custom_providers`` model metadata from a ``/v1/models`` row.
+
+    Extracts positive int ``context_length`` (from ``context_length``,
+    ``max_model_len``, ``context_window``, or ``n_ctx``) and
+    ``supports_vision: True`` when ``"image"`` is in ``input_modalities``.
+    Unknown capabilities are omitted — never written as ``False``.
+    """
+    if not isinstance(row, dict):
+        return {}
+    out: dict = {}
+    for key in ("context_length", "max_model_len", "context_window", "n_ctx"):
+        val = row.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            out["context_length"] = val
+            break
+    mods = row.get("input_modalities")
+    if isinstance(mods, (list, tuple)):
+        if any(isinstance(m, str) and m.strip().lower() == "image" for m in mods):
+            out["supports_vision"] = True
+    return out
+
+
 def _fetch_facade_models(base_v1: str,
-                         timeout: float = _FACADE_MODELS_TIMEOUT_S) -> list[str]:
-    """Model ids advertised by a facade's ``/v1/models``. Seam: tests replace
-    this so no network call happens. Raises on failure — the caller turns the
-    failure into an honest 'models not refreshed' note, never a hang (the
-    request carries a short timeout)."""
+                         timeout: float = _FACADE_MODELS_TIMEOUT_S) -> list[dict]:
+    """Model rows advertised by a facade's ``/v1/models``. Seam: tests replace
+    this so no network call happens (callers accept either ``list[dict]`` or
+    ``list[str]``). Raises on failure — the caller turns the failure into an
+    honest 'models not refreshed' note, never a hang (the request carries a
+    short timeout)."""
     url = base_v1.rstrip("/") + "/models"
     with urllib.request.urlopen(url, timeout=timeout) as resp:
         payload = json.loads(resp.read().decode("utf-8", "replace"))
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, list):
         raise ValueError("unexpected /v1/models payload (no data list)")
-    ids: list[str] = []
+    rows: list[dict] = []
     for row in data:
-        mid = row.get("id") if isinstance(row, dict) else None
-        if isinstance(mid, str) and mid:
-            ids.append(mid)
-    return ids
+        if isinstance(row, dict):
+            mid = row.get("id")
+            if isinstance(mid, str) and mid:
+                rows.append(dict(row))
+    return rows
 
 
 def _current_custom_providers() -> list[dict]:
@@ -1641,7 +1676,12 @@ def _facade_catalog_entry(requested: str, target: ComputeTarget):
                       f"registry and {base_v1}/models could not be fetched to "
                       f"confirm it ({type(exc).__name__}: {exc}) — refusing "
                       f"an unverifiable id (fail-closed)")
-    names = set(catalog)
+    names = {
+        (item.get("id") if isinstance(item, dict) else item)
+        for item in catalog
+        if (isinstance(item, dict) and isinstance(item.get("id"), str) and item.get("id"))
+        or (isinstance(item, str) and item)
+    }
     if requested not in names and canonical not in names:
         return None, (f"unknown model_id: {requested!r} is neither in the "
                       f"curated registry nor advertised by {base_v1}/models "
@@ -1690,7 +1730,14 @@ def _facade_plan_surfaces(plan: dict, *, providers, loader=None) -> dict:
             if cid != model and not _is_chat_model_id(cid, meta):
                 continue
             discovered_models.append(cid)
-            cp_entry["models"].setdefault(cid, {})
+            row_meta = _extract_model_metadata(meta)
+            existing_meta = cp_entry["models"].get(cid)
+            if isinstance(existing_meta, dict):
+                merged_meta = dict(existing_meta)
+                merged_meta.update(row_meta)
+                cp_entry["models"][cid] = merged_meta
+            else:
+                cp_entry["models"][cid] = dict(row_meta)
     except Exception as exc:  # noqa: BLE001 — fail soft, honest note
         note = (f"models not refreshed from {base_v1}/models: "
                 f"{type(exc).__name__}: {exc}; the custom_providers entry "

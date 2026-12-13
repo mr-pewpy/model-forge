@@ -349,6 +349,7 @@ _ENV_TO_FIELD = {
     "GEN_GPU_DEVICE": "gen_gpu_device",
     "COMFY_MODELS_DIR": "comfy_models_dir",
     "ADVERTISE_LEGACY_ALIASES": "advertise_legacy_aliases",
+    "CHAT_CONTEXT_LENGTH": "chat_context_length",
 }
 
 # The fields a file or an explicit override may set: exactly those reachable
@@ -451,6 +452,8 @@ def resolve_settings(env: dict | None = None, config_file: str | None = None,
         field_kwargs["chat_gpu_count"] = int(field_kwargs["chat_gpu_count"])
     if "min_reasoning_max_tokens" in field_kwargs and not isinstance(field_kwargs["min_reasoning_max_tokens"], int):
         field_kwargs["min_reasoning_max_tokens"] = int(field_kwargs["min_reasoning_max_tokens"])
+    if "chat_context_length" in field_kwargs and not isinstance(field_kwargs["chat_context_length"], int):
+        field_kwargs["chat_context_length"] = int(field_kwargs["chat_context_length"])
     if "gen_args_by_workflow" in field_kwargs and isinstance(field_kwargs["gen_args_by_workflow"], str):
         parsed_map = json.loads(field_kwargs["gen_args_by_workflow"] or "{}")
         if not isinstance(parsed_map, dict):

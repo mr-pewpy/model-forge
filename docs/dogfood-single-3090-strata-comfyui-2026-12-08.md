@@ -89,3 +89,18 @@ Every item from the initial architectural roadmap plus Finding #10 was implement
   - `model_forge_activate(facade=True)` filters `custom_providers[].models` to chat-capable models only and syncs matching legacy `providers:` entries (e.g., `providers.vllm`), pruning retired models and stale `extra_body.chat_template_kwargs`.
 
 **v2.1.1 Verification:** **963 passed** (`pytest -q`), **5/5** `hermes plugins validate`, **3/3** desktop JS smoke checks; live `/v1/models` advertises only the 5 on-disk models (`1` chat + `4` gen) with accurate `modality`, and `provider_model_ids("model-forge", force_refresh=True)` returns `['SC117/Qwen4-35B-A3B-abliterated']`.
+
+---
+
+## 7. v2.1.2 Follow-Up: Finding #11 — `context_length` & `supports_vision` Propagation (1M Context)
+
+- **Root cause found via live session audit:** Without an explicit `context_length` on custom model entries in Hermes `config.yaml`, Hermes falls back to 256K tokens, preventing proactive compaction from firing before a smaller local context window and letting summaries bloat across compactions.
+- **Facade metadata forwarding (`facade.py`, `serve.py`):**
+  - Added `CHAT_CONTEXT_LENGTH` (`chat_context_length`) fallback and a fail-soft 30 s-cached `_probe_llm_model_meta()` helper querying the chat backend's `/models` endpoint for `max_model_len` / `context_length` and `input_modalities`, retaining `_last_llm_meta` in memory across temporary backend evictions.
+  - Chat rows in `/v1/models` now emit `max_model_len`, `context_length`, and `input_modalities`; `/health` emits `facade.chat_context_length`.
+- **Activation metadata persistence (`tools.py`, `model-forge-providers/__init__.py`):**
+  - `model_forge_activate(facade=True)` extracts `context_length` and `supports_vision: True` (omitted when unknown) from `/v1/models` and persists them onto both `custom_providers[].models` and synced legacy `providers.*` entries (upgrading empty `{}` entries while preserving user-set keys).
+- **1M context on single RTX 3090 (`<ai-host>`):**
+  - Verified `SC117/Qwen4-35B-A3B-abliterated` running at `max_model_len: 1048576` (`--kv int8 --kv-resident 32768 --rope-scaling yarn --rope-scale 4 --parallel 1`, `effort: low`): **146.9 tok/s** decode, **10.31 GiB** pinned RAM for full 1M K/V, leaving 61 GiB RAM available on `<ai-host>` and 32 GiB on `<hypervisor>`.
+
+**v2.1.2 Verification:** **970 passed** (`pytest -q`), **5/5** `hermes plugins validate`, **3/3** desktop JS smoke checks.

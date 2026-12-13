@@ -219,7 +219,12 @@ def merge_custom_provider_entry(entry: dict, providers) -> tuple[list, dict]:
             row = dict(row)
             declared = _declared(row.get("models"))
             for mid, meta in (entry.get("models") or {}).items():
-                declared.setdefault(mid, dict(meta) if isinstance(meta, dict) else {})
+                new_meta = dict(meta) if isinstance(meta, dict) else {}
+                if mid in declared and isinstance(declared[mid], dict):
+                    if new_meta:
+                        declared[mid] = {**declared[mid], **new_meta}
+                else:
+                    declared[mid] = new_meta
             row["models"] = declared
             if same_name:
                 # The slug identity moved with its target: point it at the
