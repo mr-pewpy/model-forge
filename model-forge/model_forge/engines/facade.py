@@ -7,6 +7,7 @@ marker and reads ``/v1/models`` via ``openai_compat.served_models``.
 from __future__ import annotations
 
 import json
+import urllib.error
 import urllib.request
 
 from .base import EngineStatus, root_url
@@ -31,6 +32,28 @@ def fetch_facade_health(base_url: str | None = None,
     if isinstance(facade, dict) and facade.get("identity") == "model-forge-facade":
         return facade
     return None
+
+
+def fetch_facade_storage(base_url: str | None = None,
+                         timeout: float = 3.0) -> tuple[dict | None, str]:
+    """GET ``<root>/storage`` on a Model Forge facade.
+
+    Returns ``(payload, "")`` on HTTP 200 with a JSON dict carrying
+    ``ok: True``, or ``(None, reason)`` fail-soft on 404/network/parse errors.
+    """
+    root = root_url(base_url or "") or DEFAULT_ROOT
+    try:
+        with urllib.request.urlopen(f"{root}/storage", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None, f"facade at {root} does not expose GET /storage (HTTP 404)"
+        return None, f"facade /storage returned HTTP {exc.code} at {root}"
+    except Exception as exc:
+        return None, f"could not reach facade /storage at {root}: {exc}"
+    if not isinstance(data, dict) or not data.get("ok"):
+        return None, f"unexpected /storage payload from {root}"
+    return data, ""
 
 
 def detect(base_url: str | None = None) -> EngineStatus:

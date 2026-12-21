@@ -390,6 +390,13 @@ class FacadeConfig:
     advertise_legacy_aliases: bool = True
     # v2.1.2: fallback context length when backend /v1/models is unavailable
     chat_context_length: int = 0
+    # v2.1.3: read-only storage directories exposed via GET /storage
+    storage_dirs: tuple[str, ...] = ()
+
+    @property
+    def gen_enabled(self) -> bool:
+        """Whether the ComfyUI generation lane is enabled (non-empty gen_container)."""
+        return bool(str(self.gen_container or "").strip())
 
     @classmethod
     def from_env(cls, **overrides) -> "FacadeConfig":
@@ -566,6 +573,9 @@ def probe_local_hardware(config: FacadeConfig | None = None) -> dict:
                     "vram_total_gb": tot,
                     "vram_used_gb": used,
                     "vram_free_gb": free,
+                    "total_gb": tot,
+                    "used_gb": used,
+                    "free_gb": free,
                 })
     except Exception:
         gpus = []
@@ -761,10 +771,14 @@ class FacadeService:
     ) -> tuple[dict[str, str], list[str], dict[str, list[str]]]:
         """Return ``(available_gen_models, available_workflow_ids, unavailable_map)``.
 
-        When ``config.comfy_models_dir`` is set and exists on disk, checks
-        weight presence for each workflow (cached 30s) and omits any workflow
-        with missing weights from ``available_gen_models``.
+        When ``config.gen_container`` is empty (chat-only deployment), no gen
+        models or workflows are advertised. When ``config.comfy_models_dir`` is
+        set and exists on disk, checks weight presence for each workflow
+        (cached 30s) and omits any workflow with missing weights from
+        ``available_gen_models``.
         """
+        if not self.config.gen_enabled:
+            return {}, [], {}
         models_dir = str(self.config.comfy_models_dir or "").strip()
         if (
             not models_dir
@@ -1021,13 +1035,14 @@ class FacadeService:
         chat_meta = self.models.get(chat_id) or {}
         if (chat_meta.get("capabilities") or {}).get("vision"):
             caps.append("vision")
-        kinds = set(self._gen_models.values())
-        if "image" in kinds:
-            caps.append("image")
-        if any("edit" in mid or "cutout" in mid for mid in self._gen_models):
-            caps.append("image_edit")
-        if "video" in kinds:
-            caps.append("video")
+        if self.config.gen_enabled:
+            kinds = set(self._gen_models.values())
+            if "image" in kinds:
+                caps.append("image")
+            if any("edit" in mid or "cutout" in mid for mid in self._gen_models):
+                caps.append("image_edit")
+            if "video" in kinds:
+                caps.append("video")
         return caps
 
     def _residency_telemetry(self, mode: str, llm: bool, comfy: bool,
@@ -1064,10 +1079,12 @@ class FacadeService:
         """Lane readiness + rich facade telemetry, fail-soft.
 
         Preserves existing ``llm``, ``comfy``, ``mode``, ``comfy_args``, ``ok``
-        keys and attaches the ``facade`` telemetry block.
+        keys and attaches ``gen_enabled``, ``gpu_count``, ``gpus``, and the
+        ``facade`` telemetry block.
         """
+        gen_enabled = self.config.gen_enabled
         llm = bool(self._probe("llm", False))
-        comfy = bool(self._probe("comfy", False))
+        comfy = bool(self._probe("comfy", False)) if gen_enabled else False
         if "mode" in self._probes:
             probed_mode = self._probe("mode", None)
             mode = str(probed_mode) if probed_mode else None
@@ -1084,7 +1101,9 @@ class FacadeService:
                 mode = "idle"
 
         args_path = str(self.config.comfy_args_file or "")
-        if args_path and not Path(args_path).exists():
+        if not gen_enabled:
+            comfy_args = "disabled"
+        elif args_path and not Path(args_path).exists():
             comfy_args = "missing"
         else:
             comfy_args = comfy_args_state(args_path)
@@ -1097,6 +1116,21 @@ class FacadeService:
         _, available_wfs, unavailable_wfs = self._resolve_available_gen_models()
         llm_meta = self._probe_llm_model_meta()
         chat_ctx = int(llm_meta.get("max_model_len") or 0)
+        hw = self._get_hardware() or {}
+        gpus_raw = hw.get("gpus") if isinstance(hw.get("gpus"), list) else []
+        gpus_list = [
+            {
+                "index": g.get("index"),
+                "name": g.get("name"),
+                "used_gb": g.get("used_gb", g.get("vram_used_gb")),
+                "total_gb": g.get("total_gb", g.get("vram_total_gb")),
+                "free_gb": g.get("free_gb", g.get("vram_free_gb")),
+            }
+            for g in gpus_raw if isinstance(g, dict)
+        ]
+        gpu_count = hw.get("gpu_count")
+        if gpu_count is None:
+            gpu_count = len(gpus_list) if gpus_list else int(self.config.chat_gpu_count or 1)
 
         facade_info = {
             "identity": "model-forge-facade",
@@ -1104,20 +1138,45 @@ class FacadeService:
             "chat_engine": self.config.chat_engine or _CHAT_ENGINE,
             "chat_model": self.config.llm_canonical_id or CHAT_MODEL_ID,
             "chat_context_length": chat_ctx if chat_ctx > 0 else None,
-            "gen_engine": _GEN_ENGINE,
+            "gen_enabled": gen_enabled,
+            "gen_engine": _GEN_ENGINE if gen_enabled else None,
             "capabilities": self._facade_capabilities(),
             "available_workflows": available_wfs,
             "unavailable_workflows": unavailable_wfs,
-            "hardware": self._get_hardware(),
+            "hardware": hw,
             "residency": self._residency_telemetry(mode, llm, comfy, comfy_args),
             "warnings": {
                 "reasoning_truncated_count": self._reasoning_truncated_count,
                 "last_warning": self._last_warning,
             },
         }
-        return {"llm": llm, "comfy": comfy, "mode": mode,
-                "comfy_args": comfy_args, "ok": llm,
+        return {"llm": llm, "comfy": comfy, "gen_enabled": gen_enabled,
+                "mode": mode, "comfy_args": comfy_args, "ok": llm,
+                "gpu_count": gpu_count, "gpus": gpus_list,
                 "facade": facade_info}
+
+    def handle_storage(self) -> dict:
+        """Read-only inventory of configured ``storage_dirs`` (no path traversal)."""
+        dirs = [
+            str(d).strip()
+            for d in (self.config.storage_dirs or ())
+            if isinstance(d, str) and str(d).strip()
+        ]
+        if not dirs:
+            return {
+                "ok": True,
+                "roots": [],
+                "roots_skipped": [],
+                "entries": [],
+                "note": "no storage_dirs configured on this facade",
+            }
+        from .storage import StorageRoot, list_storage
+        roots = []
+        for idx, raw_dir in enumerate(dirs):
+            p = Path(os.path.abspath(os.path.expanduser(raw_dir)))
+            label = p.name or str(p)
+            roots.append(StorageRoot(f"storage-{idx}", label, p))
+        return list_storage(roots=roots)
 
     # -- chat passthrough ----------------------------------------------------
 
@@ -2039,6 +2098,8 @@ def make_handler(service: FacadeService):
             try:
                 if path == "/health":
                     self._send(200, json.dumps(service.health()).encode())
+                elif path == "/storage":
+                    self._send(200, json.dumps(service.handle_storage()).encode())
                 elif path == "/openapi.json":
                     self._send(200, json.dumps(_OPENAPI_SPEC).encode())
                 elif path == "/v1/models":
@@ -2124,6 +2185,7 @@ _OPENAPI_SPEC: dict = {
     "info": {"title": "model-forge facade", "version": "1.0.0"},
     "paths": {
         "/health": {"get": {"summary": "Facade and lane health"}},
+        "/storage": {"get": {"summary": "Read-only model storage inventory"}},
         "/openapi.json": {"get": {"summary": "OpenAPI route manifest"}},
         "/v1/models": {"get": {"summary": "List advertised models and aliases"}},
         "/v1/chat/completions": {"post": {"summary": "Chat completions passthrough"}},

@@ -126,7 +126,7 @@ def topology_entries(config: "FacadeConfig | None" = None) -> tuple[ModelEntry, 
             "boot_budget_s": float(config.chat_boot_s),
             "gpu_count": chat_gpu_count,
         }
-    return (
+    entries = [
         ModelEntry(
             id=chat_id,
             name=f"{chat_id} {chat_engine} lane",
@@ -135,24 +135,28 @@ def topology_entries(config: "FacadeConfig | None" = None) -> tuple[ModelEntry, 
             source=chat_id,
             runtime=chat_runtime,
         ),
-        ModelEntry(
-            id="comfyui-gen-lane",
-            name="ComfyUI ai-dock gen lane (single card)",
-            modality="image",
-            engines=("comfyui",),
-            source="Comfy-Org/Krea-2",
-            runtime={
-                "kind": "container",
-                "name": config.gen_container,
-                # the ai-dock lane; the broker exposed it on 18188. The health
-                # URL is its root, as the container adapter probes it.
-                "health_url": config.gen_health_url,
-                "boot_budget_s": float(config.gen_boot_s),
-                "gpu_count": 1,
-                "expected_gpu_device": config.gen_gpu_device,
-            },
-        ),
-    )
+    ]
+    if config.gen_enabled:
+        entries.append(
+            ModelEntry(
+                id="comfyui-gen-lane",
+                name="ComfyUI ai-dock gen lane (single card)",
+                modality="image",
+                engines=("comfyui",),
+                source="Comfy-Org/Krea-2",
+                runtime={
+                    "kind": "container",
+                    "name": config.gen_container,
+                    # the ai-dock lane; the broker exposed it on 18188. The health
+                    # URL is its root, as the container adapter probes it.
+                    "health_url": config.gen_health_url,
+                    "boot_budget_s": float(config.gen_boot_s),
+                    "gpu_count": 1,
+                    "expected_gpu_device": config.gen_gpu_device,
+                },
+            )
+        )
+    return tuple(entries)
 
 
 # The production-default entries (byte-identical to the former hardcoded
@@ -193,6 +197,8 @@ def topology_bookings(config: "FacadeConfig | None" = None) -> dict[str, dict]:
         chat_id: {"vram_gb": chat_booked, "source": "published",
                   "load_s": chat_boot},
     }
+    if config is not None and not config.gen_enabled:
+        return bookings
     reg = registry_bookings()
     wf_ids = list(GEN_WORKFLOW_IDS)
     if config is not None and (config.workflows_dir or config.workflows_manifest):
@@ -350,6 +356,7 @@ _ENV_TO_FIELD = {
     "COMFY_MODELS_DIR": "comfy_models_dir",
     "ADVERTISE_LEGACY_ALIASES": "advertise_legacy_aliases",
     "CHAT_CONTEXT_LENGTH": "chat_context_length",
+    "STORAGE_DIRS": "storage_dirs",
 }
 
 # The fields a file or an explicit override may set: exactly those reachable
@@ -408,6 +415,9 @@ def resolve_settings(env: dict | None = None, config_file: str | None = None,
         "comfy_output_dir": "/output",
     }
     for env_name, field in _ENV_TO_FIELD.items():
+        if env_name == "GEN_CONTAINER" and env_name in env:
+            merged[field] = str(env.get(env_name) or "").strip()
+            continue
         value = env.get(env_name)
         if value not in (None, ""):
             merged[field] = value
@@ -462,6 +472,26 @@ def resolve_settings(env: dict | None = None, config_file: str | None = None,
     if "advertise_legacy_aliases" in field_kwargs and not isinstance(field_kwargs["advertise_legacy_aliases"], bool):
         raw_bool = str(field_kwargs["advertise_legacy_aliases"]).strip().lower()
         field_kwargs["advertise_legacy_aliases"] = raw_bool not in ("0", "false", "no", "off", "")
+    if "storage_dirs" in field_kwargs:
+        raw_dirs = field_kwargs["storage_dirs"]
+        if isinstance(raw_dirs, str):
+            s = raw_dirs.strip()
+            if s.startswith("["):
+                parsed_dirs = json.loads(s)
+                if not isinstance(parsed_dirs, list):
+                    raise ValueError("STORAGE_DIRS must be a list of directory paths")
+                field_kwargs["storage_dirs"] = tuple(
+                    str(d).strip() for d in parsed_dirs if str(d).strip()
+                )
+            else:
+                sep = "," if "," in s else os.pathsep
+                field_kwargs["storage_dirs"] = tuple(
+                    p.strip() for p in s.split(sep) if p.strip()
+                )
+        elif isinstance(raw_dirs, (list, tuple)):
+            field_kwargs["storage_dirs"] = tuple(
+                str(d).strip() for d in raw_dirs if str(d).strip()
+            )
     try:
         port_int = int(str(resolved_port))
     except (TypeError, ValueError):

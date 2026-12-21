@@ -106,6 +106,18 @@ def _fetch_facade_health(base_url: str | None) -> dict | None:
         return fetch_facade_health(base_url)
     except Exception:  # noqa: BLE001 — fail-soft
         return None
+
+
+def _fetch_facade_storage(base_url: str | None) -> tuple[dict | None, str]:
+    """Fail-soft wrapper around ``engines.facade.fetch_facade_storage``.
+    Injectable in tests via ``monkeypatch.setattr(tools, "_fetch_facade_storage", ...)``."""
+    if not base_url:
+        return None, "target has no base_url"
+    try:
+        from .engines.facade import fetch_facade_storage
+        return fetch_facade_storage(base_url)
+    except Exception as exc:  # noqa: BLE001 — fail-soft
+        return None, f"facade /storage probe failed: {exc}"
 # --- /model integration (model-selection-integration.md) --------------------
 # Persisted provider slugs are resolvable identities only: registered slugs
 # ("strata" / "maya" — registered by the model-forge-providers package), the
@@ -178,7 +190,10 @@ def merge_custom_provider_entry(entry: dict, providers, *,
     for row in rows:
         row_name = str(row.get("name") or "").strip()
         row_base = str(row.get("base_url") or row.get("url") or "").strip()
-        same_name = bool(name) and row_name == name
+        same_name = bool(name) and (
+            row_name == name
+            or custom_provider_name(row_name) == custom_provider_name(name)
+        )
         same_route = (bool(base) and bool(row_base)
                       and row_base.rstrip("/").lower() == base.rstrip("/").lower()
                       and str(row.get("api_mode") or "").strip() == mode)
@@ -857,7 +872,9 @@ def policy_hook(tool_name: str, args: dict | None = None, task_id: str = "",
             "rule_key": "model-forge:target_add",
         }
     if tool_name == "model_forge_activate" and args.get("apply") is True:
-        slug = custom_provider_slug_for(str(args.get("target") or "local"))
+        slug = custom_provider_slug_for(
+            str(args.get("provider_name") or args.get("target") or "local")
+        )
         shown_engine_model = args.get("engine_model") or "(registry default)"
         surface = str(args.get("surface") or "auto").strip().lower() or "auto"
         requested_mid = str(args.get("model_id") or "").strip()
@@ -1423,7 +1440,7 @@ def install_plan(entry: ModelEntry, target: ComputeTarget,
 
 def activation_plan(entry: ModelEntry, target: ComputeTarget,
                     available_engines: list[str], engine_model: str = "",
-                    surface: str = "auto") -> dict:
+                    surface: str = "auto", provider_name: str = "") -> dict:
     """What model_forge_activate would do — no side effects (unit-tested)."""
     if entry.id in _CATALOG_MARKER_IDS:
         return {"ok": False, "action": "placeholder_not_activatable",
@@ -1527,8 +1544,9 @@ def activation_plan(entry: ModelEntry, target: ComputeTarget,
     provider = _PROVIDER_FOR_ENGINE.get(engine, "custom")
     model_id = engine_model or native_id_for(entry.id, engine)
     base_v1 = root_url(target.base_url) + "/v1"
-    slug = custom_provider_slug_for(target.id)
-    cp_entry = custom_provider_entry(model_id, name=custom_provider_name(target.id),
+    display_name = str(provider_name or "").strip() or custom_provider_name(target.id)
+    slug = custom_provider_slug_for(display_name)
+    cp_entry = custom_provider_entry(model_id, name=display_name,
                                      base_url=base_v1)
     plan = {
         "ok": True,
@@ -2441,7 +2459,8 @@ def _target_rows(targets) -> list[dict]:
     targets_out = []
     for t in targets:
         hw = _hw_for_target(t)
-        targets_out.append({
+        detected = _detect("" if t.kind == "local" else t.base_url)
+        row = {
             "id": t.id,
             "label": t.label,
             "kind": t.kind,
@@ -2469,9 +2488,45 @@ def _target_rows(targets) -> list[dict]:
                     "models_loaded": list(e.models_loaded),
                     "source": getattr(e, "source", "") or "auto-detected",
                 }
-                for e in _detect("" if t.kind == "local" else t.base_url)
+                for e in detected
             ],
-        })
+        }
+        facade_eng = next(
+            (e for e in detected if e.id == "model-forge-facade" and e.available),
+            None,
+        )
+        if facade_eng is not None:
+            facade_info = _fetch_facade_health(facade_eng.endpoint or t.base_url)
+            if isinstance(facade_info, dict):
+                fhw = facade_info.get("hardware")
+                fhw = fhw if isinstance(fhw, dict) else {}
+                raw_gpus = fhw.get("gpus") if isinstance(fhw.get("gpus"), list) else []
+                gpus_norm = [
+                    {
+                        "index": g.get("index"),
+                        "name": g.get("name"),
+                        "used_gb": g.get("used_gb", g.get("vram_used_gb")),
+                        "total_gb": g.get("total_gb", g.get("vram_total_gb")),
+                        "free_gb": g.get("free_gb", g.get("vram_free_gb")),
+                    }
+                    for g in raw_gpus if isinstance(g, dict)
+                ]
+                gpu_count = fhw.get("gpu_count")
+                if gpu_count is None and gpus_norm:
+                    gpu_count = len(gpus_norm)
+                live_vram = fhw.get("vram_total_gb")
+                gen_enabled = facade_info.get("gen_enabled")
+                if gen_enabled is None:
+                    gen_enabled = facade_info.get("gen_engine") is not None
+                row["facade_telemetry"] = {
+                    "gpu_count": gpu_count,
+                    "gpus": gpus_norm,
+                    "live_vram_gb": live_vram,
+                    "gen_enabled": bool(gen_enabled),
+                    "chat_engine": facade_info.get("chat_engine"),
+                    "chat_model": facade_info.get("chat_model"),
+                }
+        targets_out.append(row)
     return targets_out
 
 
@@ -3460,7 +3515,8 @@ def model_forge_activate(args: dict | None = None, **kwargs) -> str:
                 )
         plan = activation_plan(entry, effective_target, available,
                                engine_model=str(args.get("engine_model", "")),
-                               surface=surface)
+                               surface=surface,
+                               provider_name=str(args.get("provider_name") or "").strip())
         if plan.get("ok") and plan.get("action") == "persist_model_selection":
             mods = {m for e in statuses if e.available for m in e.modalities}
             root = root_url(effective_target.base_url)
@@ -3625,7 +3681,27 @@ def model_forge_storage(args: dict | None = None, **kwargs) -> str:
             return _dump({"error": f"unknown action: {action!r}; valid "
                                    f"actions: ['list', 'delete', 'resources']"})
         if action == "list":
-            return _dump(storage.list_storage())
+            target_id = str(args.get("target") or "local").strip() or "local"
+            if target_id == "local":
+                return _dump(storage.list_storage())
+            target = get_target(target_id)
+            if target is None:
+                return _dump({"ok": False, "error": f"unknown target: {target_id!r}"})
+            remote, err = _fetch_facade_storage(target.base_url)
+            if remote is None:
+                return _dump({
+                    "ok": False,
+                    "target": target.id,
+                    "entries": [],
+                    "roots": [],
+                    "error": err or (
+                        f"target {target.id!r} has no reachable Model Forge "
+                        f"facade GET /storage route"
+                    ),
+                })
+            out = dict(remote)
+            out.setdefault("target", target.id)
+            return _dump(out)
         if action == "resources":
             return _dump(storage_resources(args))
         ref = str(args.get("entry") or "").strip()

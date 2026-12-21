@@ -114,6 +114,26 @@ CURATED_CHAT_VISION = (
         "note": "35B-A3B MoE chat model; fits single 24 GB GPU via Strata MoE "
                 "offloading or quantized GGUF.",
     },
+    {
+        "id": "muse-glimmer-1.5-30b",
+        "name": "Muse Glimmer 1.5 (30B)",
+        "modality": "chat",
+        "engines": ("llamacpp", "vllm"),
+        "served_ids": ("muse-glimmer-1.5-30b",),
+        "note": "Apache 2.0 dense 30B multimodal chat + vision, 1M context; "
+                "official Meta QAD GGUF (INT4-Q4_K ~15 GB, Q8_0 ~28 GB), "
+                "optional DFlash-2 drafter; uncensored community GGUF variant "
+                "also available.",
+    },
+    {
+        "id": "mistral-5-nano-95b-a7b",
+        "name": "Mistral 5 Nano (95B-A7B MoE)",
+        "modality": "chat",
+        "engines": ("llamacpp",),
+        "served_ids": ("mistral-5-nano-95b-a7b",),
+        "note": "95B-A7B MoE, 1M context, ~46-55 GB GGUF; fits dual-GPU or "
+                "single-GPU + system RAM expert-offload on llama.cpp.",
+    },
 )
 
 CURATED_IDS = tuple(row["id"] for row in CURATED_CHAT_VISION)
@@ -133,6 +153,8 @@ MODEL_CAPABILITIES = {
     "glm-5.3-flash": {"supports_vision": True},
     "glm-maya-s": {"supports_vision": True},
     "minicpm-v-4.6": {"supports_vision": True},
+    "muse-glimmer-1.5-30b": {"supports_vision": True},
+    "mistral-5-nano-95b-a7b": {},
     # Not a chat-model candidate (OCR modality) but served on OpenAI-compatible
     # endpoints: the one model whose context window the registry states.
     "deepseek-ocr-2": {"supports_vision": True, "context_window": 8192},

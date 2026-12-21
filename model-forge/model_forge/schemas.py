@@ -402,6 +402,14 @@ ACTIVATE = {
                     "false/omitted = engine-native activation only."
                 ),
             },
+            "provider_name": {
+                "type": "string",
+                "description": (
+                    "Optional display name for the custom_providers entry "
+                    "(e.g. 'Local' -> slug 'custom:local'). Defaults to the "
+                    "compute target id."
+                ),
+            },
             "apply": {
                 "type": "boolean",
                 "description": (
@@ -462,8 +470,11 @@ STORAGE = {
             "target": {
                 "type": "string",
                 "description": (
-                    "For action=resources: one compute target id (default: "
-                    "every registered compute target)."
+                    "For action=list: compute target id (default 'local'; "
+                    "remote targets query the target's Model Forge facade "
+                    "GET /storage route read-only). For action=resources: "
+                    "one compute target id (default: every registered compute "
+                    "target)."
                 ),
             },
         },

@@ -219,6 +219,33 @@ MODELS: tuple[ModelEntry, ...] = (
         note="Maya tiers (XS..L) self-select from your memory pool; vision capable.",
         engine_models={"maya": "glm-maya-s"},
     ),
+    ModelEntry(
+        id="muse-glimmer-1.5-30b",
+        name="Muse Glimmer 1.5 (30B)",
+        modality="chat",
+        engines=("llamacpp", "vllm"),
+        source="meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        size_gb=15.0,
+        vram_gb_min=18.0,
+        status="known",
+        note="Apache 2.0 dense 30B multimodal chat + vision, 1M context; "
+             "official Meta QAD GGUF (INT4-Q4_K ~15 GB, Q8_0 ~28 GB), "
+             "optional DFlash-2 drafter; uncensored community GGUF variant "
+             "also available.",
+    ),
+    ModelEntry(
+        id="mistral-5-nano-95b-a7b",
+        name="Mistral 5 Nano (95B-A7B MoE)",
+        modality="chat",
+        engines=("llamacpp",),
+        source="mistralai/Mistral-5-Nano-95B-A7B-GGUF",
+        size_gb=50.0,
+        vram_gb_min=44.0,
+        ram_gb_min=64.0,
+        status="known",
+        note="95B-A7B MoE, 1M context, ~46-55 GB GGUF; fits dual-GPU or "
+             "single-GPU + system RAM expert-offload on llama.cpp.",
+    ),
     # --- vision / ocr ---
     ModelEntry(
         id="minicpm-v-4.6",
