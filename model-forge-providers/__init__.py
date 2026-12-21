@@ -129,10 +129,14 @@ CURATED_CHAT_VISION = (
         "id": "mistral-5-nano-95b-a7b",
         "name": "Mistral 5 Nano (95B-A7B MoE)",
         "modality": "chat",
-        "engines": ("llamacpp",),
+        "engines": ("llamacpp", "vllm"),
         "served_ids": ("mistral-5-nano-95b-a7b",),
-        "note": "95B-A7B MoE, 1M context, ~46-55 GB GGUF; fits dual-GPU or "
-                "single-GPU + system RAM expert-offload on llama.cpp.",
+        "note": "Mistral 5 Ecosystem Open-Weight License; 95.2B-A6.7B MoE multimodal "
+                "chat + vision + tunable thinking/reasoning, 1M context; verified GGUFs at "
+                "antirez/mistral-5-nano-gguf (Q8_0-MXFP4-Q2_K 45.7 GiB, Q8_0-MXFP4 "
+                "54.5 GiB, DwarfStar single-file vision layout) and "
+                "grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF (MXFP4-Q8_0 51.4 GiB "
+                "+ 3.1 GiB mmproj); official base mistralai/Mistral-5-Nano-95B-A7B.",
     },
 )
 
@@ -154,7 +158,7 @@ MODEL_CAPABILITIES = {
     "glm-maya-s": {"supports_vision": True},
     "minicpm-v-4.6": {"supports_vision": True},
     "muse-glimmer-1.5-30b": {"supports_vision": True},
-    "mistral-5-nano-95b-a7b": {},
+    "mistral-5-nano-95b-a7b": {"supports_vision": True, "supports_reasoning": True},
     # Not a chat-model candidate (OCR modality) but served on OpenAI-compatible
     # endpoints: the one model whose context window the registry states.
     "deepseek-ocr-2": {"supports_vision": True, "context_window": 8192},

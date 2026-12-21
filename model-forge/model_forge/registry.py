@@ -237,14 +237,18 @@ MODELS: tuple[ModelEntry, ...] = (
         id="mistral-5-nano-95b-a7b",
         name="Mistral 5 Nano (95B-A7B MoE)",
         modality="chat",
-        engines=("llamacpp",),
-        source="mistralai/Mistral-5-Nano-95B-A7B-GGUF",
-        size_gb=50.0,
+        engines=("llamacpp", "vllm"),
+        source="antirez/mistral-5-nano-gguf",
+        size_gb=45.7,
         vram_gb_min=44.0,
         ram_gb_min=64.0,
         status="known",
-        note="95B-A7B MoE, 1M context, ~46-55 GB GGUF; fits dual-GPU or "
-             "single-GPU + system RAM expert-offload on llama.cpp.",
+        note="Mistral 5 Ecosystem Open-Weight License; 95.2B-A6.7B MoE multimodal "
+             "chat + vision + tunable thinking/reasoning, 1M context; verified GGUFs at "
+             "antirez/mistral-5-nano-gguf (Q8_0-MXFP4-Q2_K 45.7 GiB, Q8_0-MXFP4 "
+             "54.5 GiB, DwarfStar single-file vision layout) and "
+             "grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF (MXFP4-Q8_0 51.4 GiB "
+             "+ 3.1 GiB mmproj); official base mistralai/Mistral-5-Nano-95B-A7B.",
     ),
     # --- vision / ocr ---
     ModelEntry(
