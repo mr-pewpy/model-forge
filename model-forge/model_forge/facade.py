@@ -1111,7 +1111,7 @@ class FacadeService:
         try:
             from . import __version__ as pkg_version
         except Exception:
-            pkg_version = "2.1.2"
+            pkg_version = "2.2.0"
 
         _, available_wfs, unavailable_wfs = self._resolve_available_gen_models()
         llm_meta = self._probe_llm_model_meta()
@@ -1134,7 +1134,7 @@ class FacadeService:
 
         facade_info = {
             "identity": "model-forge-facade",
-            "version": str(pkg_version or "2.1.2"),
+            "version": str(pkg_version or "2.2.0"),
             "chat_engine": self.config.chat_engine or _CHAT_ENGINE,
             "chat_model": self.config.llm_canonical_id or CHAT_MODEL_ID,
             "chat_context_length": chat_ctx if chat_ctx > 0 else None,

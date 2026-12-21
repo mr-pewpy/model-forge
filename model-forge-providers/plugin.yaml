@@ -1,13 +1,16 @@
 name: model-forge-providers
 kind: model-provider
-version: 2.1.2
+version: 2.2.0
 requires_hermes: ">=0.23.0"
 description: >-
-  Local engine providers for Model Forge (Strata, Project Maya) — run Hermes
-  on local MoE engines. Registers keyless provider profiles; lists served
+  Curated local & LAN model-provider profiles for Model Forge (Strata, Project
+  Maya) — run Hermes chat on local MoE engines with keyless /model routing,
+  auto-discovered endpoints, and vision/reasoning capabilities. Lists served
   models by probing the /v1/models listing of engine endpoints you configure
-  (environment override, Model Forge settings, custom_providers entries);
-  its hermes model setup step writes the model config and a custom_providers
-  entry only after your interactive pick. No telemetry.
+  (environment override, Model Forge settings, custom_providers entries); its
+  hermes model setup step writes the model config and a custom_providers entry
+  only after your interactive pick. Disclosure — sends prompts and requests to
+  user-configured endpoints; no third-party network calls, no shell commands,
+  no stored credentials, no telemetry.
 author: anai (Pewpy)
 license: MIT

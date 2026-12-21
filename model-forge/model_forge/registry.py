@@ -228,23 +228,24 @@ MODELS: tuple[ModelEntry, ...] = (
         size_gb=15.0,
         vram_gb_min=18.0,
         status="known",
-        note="Apache 2.0 dense 30B multimodal chat + vision, 1M context; "
-             "official Meta QAD GGUF (INT4-Q4_K ~15 GB, Q8_0 ~28 GB), "
-             "optional DFlash-2 drafter; uncensored community GGUF variant "
-             "also available.",
+        note="Apache 2.0 dense 30B multimodal chat + vision, verified 1M context "
+             "(q4_0 KV fits 1x and 2x 24GB GPUs with DFlash-2); official Meta QAD "
+             "GGUF (INT4-Q4_K ~15 GB, Q8_0 ~28 GB); uncensored community GGUF "
+             "variant also available.",
     ),
     ModelEntry(
         id="mistral-5-nano-95b-a7b",
         name="Mistral 5 Nano (95B-A7B MoE)",
         modality="chat",
-        engines=("llamacpp", "vllm"),
+        engines=("llamacpp", "vllm", "strata", "maya"),
         source="antirez/mistral-5-nano-gguf",
         size_gb=45.7,
         vram_gb_min=44.0,
         ram_gb_min=64.0,
         status="known",
         note="Mistral 5 Ecosystem Open-Weight License; 95.2B-A6.7B MoE multimodal "
-             "chat + vision + tunable thinking/reasoning, 1M context; verified GGUFs at "
+             "chat + vision + tunable thinking/reasoning, 1M context; Project Maya, "
+             "llama.cpp, and Strata support; verified GGUFs at "
              "antirez/mistral-5-nano-gguf (Q8_0-MXFP4-Q2_K 45.7 GiB, Q8_0-MXFP4 "
              "54.5 GiB, DwarfStar single-file vision layout) and "
              "grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF (MXFP4-Q8_0 51.4 GiB "

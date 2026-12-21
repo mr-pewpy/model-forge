@@ -1,15 +1,33 @@
 # Model Forge
 
-**Local models for every modality — find your hardware, pick a model, and
-Hermes runs it. No account, no API key — models run on hardware you control.**
+![Model Forge Banner](../docs/assets/model-forge-banner.png)
 
-Model Forge is a Hermes Agent plugin that makes local AI a first-class
-experience across every modality: chat, vision, OCR, image generation, image
-editing, video, 3D meshes, music, sound effects, and voice. It finds your
-hardware, shows you which models fit, maps each model to the right inference
-engine (llama.cpp, Strata, Ollama, vLLM, ComfyUI, and more), and wires each
-model into Hermes as a provider — so every native tool (chat,
-`image_generate`, `video_generate`, `vision`, TTS) can use it.
+**Multi-engine local & LAN AI control plane for Hermes — discover your GPUs, pick models across 11 modalities, manage VRAM residency with zero OOMs, and wire everything natively into Hermes.**
+
+## What It Does
+
+Model Forge turns local and LAN GPUs into a unified, first-class Hermes experience across **11 modalities**: chat, vision, OCR, image generation, image editing, video, 3D meshes, music, sound effects, TTS, and embeddings. It inspects local and remote multi-GPU hardware, scores model fit against real VRAM/RAM budgets (including 1M-context chat models), manages swap-to-fit GPU residency, and wires running engines into Hermes native tools (`chat`, `vision`, `image_generate`, `video_generate`, TTS).
+
+## Supported Engines & Modalities
+
+- **Engines**: `llama.cpp`, `vLLM`, `Strata`, `Project Maya`, `Ollama`, `ComfyUI`, `SGLang`, `Exo`, and any OpenAI-compatible `/v1` gateway.
+- **Modalities**: Chat (including 1M-context dense & MoE), Vision, OCR, Image Generation, Image Editing, Video (T2V/I2V), 3D (Image→GLB), Music, SFX, TTS/Voice Clone, Embeddings.
+
+## Quickstart in Hermes
+
+1. **Browse & Fit** — Ask Hermes: *"Show chat models that fit my GPU"* (runs `model_forge_browse(modality="chat")`).
+2. **Add Target & Inspect** — Ask Hermes: *"Check my GPU status"* (`model_forge_status`) or *"Add my LAN GPU box at http://192.0.2.10:8080"* (`model_forge_target_add`).
+3. **Activate & Chat** — Ask Hermes: *"Activate muse-glimmer-1.5-30b as my default model"* (`model_forge_activate`), then switch anytime with `/model` or open the native **`/model-forge`** workspace in Hermes Desktop.
+
+## LAN Facade Setup
+
+Running GPUs on a dedicated LAN host (e.g. `gpu-box.example.com` at `http://192.0.2.10:8080`)? Register it once with `model_forge_target_add` or in **Settings → Plugins → Model Forge → Compute targets**:
+
+```json
+[{"id": "gpu-box", "label": "gpu-box.example.com", "base_url": "http://192.0.2.10:8080", "kind": "lan", "vram_gb": 48, "ram_gb": 128}]
+```
+
+Model Forge reads live multi-GPU telemetry, active resident models, and remote `/storage` weight inventory directly from the facade.
 
 ## Why
 
