@@ -67,7 +67,7 @@ run through a user-configured OpenAI-compatible media gateway.
 | Tool | What it does |
 |------|--------------|
 | `model_forge_status` | GPUs, VRAM, RAM, engines per compute target, declared engine endpoints (settings), model-storage listing, pull credentials — plus the pointing invitation (exact next steps) when no GPU and no compute targets exist |
-| `model_forge_browse` | Models by modality with an advisory fit verdict per target, plus a live HuggingFace "fresh" section (`fresh=false` = curated only) |
+| `model_forge_browse` | Models by modality with an advisory fit verdict per target, a live HuggingFace "fresh" section, and OpenEvals agentic coding leaderboard rankings filtered to your VRAM budget (`fresh=false` = curated only) |
 | `model_forge_target_add` | Register a compute target (a remote host, a cloud instance) — asks for your approval first |
 | `model_forge_install` | Pull a model: plugin-side HF download (sha256, resume, job polling), a running Maya's HTTP pull, or the exact engine CLI command to run yourself; provision an engine (`action=engine_install`) from its vendor's official installer after your approval |
 | `model_forge_activate` | Connect a running chat model as Hermes' default (plan-only; `apply=true` writes config after human approval) |

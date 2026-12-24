@@ -1,5 +1,5 @@
 name: model-forge
-version: 2.2.0
+version: 2.2.1
 requires_hermes: ">=0.23.0"
 description: >-
   Run local & LAN AI across 11 modalities (chat, vision, OCR, image, video, 3D,

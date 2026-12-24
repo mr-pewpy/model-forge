@@ -2634,6 +2634,7 @@ def model_forge_browse(args: dict | None = None, **kwargs) -> str:
         if invitation is not None:
             out["invitation"] = invitation
         out.update(_fresh_section(args, entries))
+        out.update(_leaderboard_section(args, hw))
         return _dump(out)
     except Exception as exc:
         return _err(exc)
@@ -2680,6 +2681,37 @@ def _fresh_section(args: dict, entries: list[ModelEntry]) -> dict:
                       "(unvetted: no fit estimate, no engine mapping). "
                       "Curated entries above are hand-maintained and "
                       "fit-priced.",
+    }
+
+
+def _leaderboard_section(args: dict, hw) -> dict:
+    """OpenEvals local-llm-leaderboard (agentic coding) block for chat browse.
+
+    Populated when modality is None or 'chat' and fresh is not disabled.
+    Skipped for non-chat modalities (image, video, music, etc.) so agentic
+    coding scores are never misapplied to media modalities.
+    """
+    from . import discovery
+    modality = args.get("modality") or None
+    if _fresh_disabled(args.get("fresh")) or modality not in (None, "chat"):
+        return {
+            "leaderboard": [],
+            "leaderboard_status": "skipped",
+            "leaderboard_source": discovery.OPENEVALS_SOURCE,
+            "leaderboard_updated": "",
+        }
+    vram = float(getattr(hw, "total_vram_gb", 0.0) or 0.0)
+    budget = vram if vram > 0 else float(getattr(hw, "budget_gb", 0.0) or 0.0)
+    query = str(args.get("query") or "").strip()
+    res = discovery.fetch_openevals_leaderboard(
+        budget_gb=(budget if budget > 0 else None),
+        query=query,
+    )
+    return {
+        "leaderboard": res["rows"],
+        "leaderboard_status": res["status"],
+        "leaderboard_source": res["source"],
+        "leaderboard_updated": res["updated"],
     }
 
 

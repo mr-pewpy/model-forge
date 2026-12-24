@@ -1,6 +1,6 @@
 name: model-forge-providers
 kind: model-provider
-version: 2.2.0
+version: 2.2.1
 requires_hermes: ">=0.23.0"
 description: >-
   Curated local & LAN model-provider profiles for Model Forge (Strata, Project
