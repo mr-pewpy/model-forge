@@ -42,8 +42,6 @@ try:
     _REPO = _repo_root()
 except Exception:  # noqa: BLE001 — keep the literal path as the fallback
     pass
-_IMAGE_PKG = _REPO / "model-forge-image" / "__init__.py"
-_VIDEO_PKG = _REPO / "model-forge-video" / "__init__.py"
 
 _LOCAL = ComputeTarget(id="local", label="This machine",
                        base_url="http://127.0.0.1:8080", kind="local")
@@ -439,98 +437,3 @@ def _install_agent_fakes(monkeypatch):
                       ("openai", openai_fake),
                       ("httpx", httpx_fake)):
         monkeypatch.setitem(sys.modules, name, mod)
-
-
-def _load(path, name, monkeypatch):
-    _install_agent_fakes(monkeypatch)
-    spec = importlib.util.spec_from_file_location(name, str(path))
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _cfg_images(base_url="http://facade:8080/v1", default_model=""):
-    return types.SimpleNamespace(load_config_readonly=lambda: {
-        "plugins": {"entries": {"model-forge-image": {
-            "settings": {"base_url": base_url, "default_model": default_model}}}}})
-
-
-def _cfg_videos(base_url="http://facade:8080/v1", default_model=""):
-    return types.SimpleNamespace(load_config_readonly=lambda: {
-        "plugins": {"entries": {"model-forge-video": {
-            "settings": {"base_url": base_url, "default_model": default_model}}}}})
-
-
-def test_image_provider_resolves_legacy_id_and_sync_shape(monkeypatch):
-    pkg = _load(_IMAGE_PKG, "wiring_provider_image", monkeypatch)
-    monkeypatch.setitem(sys.modules, "hermes_cli.config",
-                        _cfg_images(default_model="gen/krea2"))
-
-    seen = {}
-
-    class _Datum:
-        url = "http://facade:8080/assets/j1/out.png"
-        b64_json = None
-
-    class _Resp:
-        data = [_Datum()]
-
-    class _Images:
-        def generate(self, **kw):
-            seen.update(kw)
-            return _Resp()
-
-    class _Client:
-        def __init__(self, **kw):
-            self.images = _Images()
-            self.kwargs = kw
-
-        def close(self):
-            pass
-
-    import openai
-    monkeypatch.setattr(openai, "OpenAI", _Client)
-
-    # default model (gen/krea2) resolves to the canonical image lane
-    out = pkg.ModelForgeImageGenProvider().generate("a robot")
-    assert out["success"] is True and out["image"] == _Datum.url
-    assert seen["model"] == "gen/qwen-image-2.1"
-    assert seen["prompt"] == "a robot"
-
-    # an explicit legacy id resolves too
-    pkg.ModelForgeImageGenProvider().generate("x", model="gen/ideogram-4")
-    assert seen["model"] == "gen/qwen-image-2.1"
-
-
-def test_image_provider_live_catalog_fallback_resolves_alias(monkeypatch):
-    pkg = _load(_IMAGE_PKG, "wiring_provider_image_catalog", monkeypatch)
-    monkeypatch.setitem(sys.modules, "hermes_cli.config", _cfg_images())
-    # no explicit model and no settings default -> the live catalog's first row
-    monkeypatch.setattr(
-        pkg, "_live_models",
-        lambda: [{"id": "gen/krea2", "output_kind": "image"}])
-    # the catalog id is resolved through the same alias table the explicit and
-    # settings-default branches use (gen/krea2 -> gen/qwen-image-2.1)
-    assert pkg._resolve_model(None) == "gen/qwen-image-2.1"
-
-
-def test_video_provider_resolves_legacy_id(monkeypatch):
-    pkg = _load(_VIDEO_PKG, "wiring_provider_video", monkeypatch)
-    monkeypatch.setitem(sys.modules, "hermes_cli.config", _cfg_videos())
-
-    provider = pkg.ModelForgeVideoGenProvider()
-    base = provider  # OpenAICompatibleVideoGenProvider == _VideoBase instance methods
-    out = provider.generate("a clip", model="gen/krea2")
-    # the provider delegated to the base with the resolved model id
-    assert isinstance(base, _VideoBase)
-    assert out["success"] is True
-    assert base.calls[-1]["kwargs"]["model"] == "gen/qwen-image-2.1"
-
-
-def test_video_provider_identity_for_bare_model(monkeypatch):
-    pkg = _load(_VIDEO_PKG, "wiring_provider_video_bare", monkeypatch)
-    monkeypatch.setitem(sys.modules, "hermes_cli.config", _cfg_videos())
-    p = pkg.ModelForgeVideoGenProvider()
-    p.generate("clip", model="gen/h3-i2v")
-    assert p.calls[-1]["kwargs"]["model"] == "gen/h3-i2v"

@@ -297,21 +297,14 @@ register them.
 GGUF chat models are served by Hermes' core Local Models catalog — Model Forge
 never duplicates that catalog; it complements it.
 
-## Bundled provider plugins
+## All-in-one unified plugin (`v2.3.0`)
 
-This repo also ships three provider packages:
+One install (`hermes plugins install model-forge`) ships everything together:
 
-- **`model-forge-providers/`** (`kind: model-provider`): registers `strata`
-  and `maya` as first-class Hermes model providers (keyless, local — the LM
-  Studio profile pattern), so `hermes model` / `--provider strata` can run
-  Hermes directly on those engines.
-- **`model-forge-image/`** (`kind: backend`): routes `image_generate` to ANY
-  OpenAI-compatible images API (an OpenAI-compatible media gateway,
-  vLLM-Omni, SGLang Diffusion)
-  — endpoint via **Settings → Plugins** or `MODEL_FORGE_IMAGE_BASE_URL`.
-- **`model-forge-video/`** (`kind: backend`): routes `video_generate` to any
-  OpenAI video job API — endpoint via **Settings → Plugins** or
-  `MODEL_FORGE_VIDEO_BASE_URL`.
+- **8 Hermes tools** (`model_forge_status`, `model_forge_browse`, `model_forge_target_add`, `model_forge_install`, `model_forge_activate`, `model_forge_generate_media`, `model_forge_storage`, `model_forge_broker`) + OpenEvals agentic coding leaderboard discovery + `/model-forge` command + `pre_tool_call` approval gate.
+- **Native Hermes Desktop workspace** (`desktop/plugin.js` + `dashboard/plugin_api.py`): full `/model-forge` page, dockable side pane, Settings → Plugins view, and read-only REST bridge.
+- **Bundled model providers** (`providers/` via `provides_model_providers: [providers]`): registers `model-forge`, `strata`, and `maya` as first-class Hermes model providers (keyless, local/LAN — the LM Studio profile pattern), so `hermes model` / `--provider strata` can run Hermes directly on those engines.
+- **Built-in image & video providers**: routes `image_generate` and `video_generate` to any OpenAI-compatible `/v1` media API (vLLM-Omni, SGLang Diffusion, media facade) or direct ComfyUI `/prompt` endpoint — configured via **Settings → Plugins → Model Forge** or `MODEL_FORGE_IMAGE_BASE_URL` / `MODEL_FORGE_VIDEO_BASE_URL`.
 
 ## Pull credentials (Hugging Face / ModelScope)
 
@@ -533,20 +526,17 @@ copies are the working manual path.
 
 ## Development
 
-The repo holds five installable packages: `model-forge/` (tools + hooks),
-`model-forge-image/` and `model-forge-video/` (media backends),
-`model-forge-desktop/` (desktop pane), and `model-forge-providers/`
-(`kind: model-provider`).
+The repo ships a single unified installable plugin package: `model-forge/`
+(tools, hooks, Desktop workspace, dashboard API, built-in image/video media
+providers, and bundled `providers/` model-provider profiles via
+`provides_model_providers: [providers]`).
 
 ```bash
 python3 tests/run.py                # stdlib runner, no deps; without pytest it
                                     # skips fixture-based tests
 pytest -q                           # same suite under pytest (root config: pytest.ini)
-cd model-forge          # the tools plugin
-hermes plugins doctor . --ci        # load-test in isolation
-hermes plugins validate .           # the catalog CI check
-cd ../model-forge-providers
-hermes plugins doctor . --ci && hermes plugins validate .
+hermes plugins doctor ./model-forge --ci   # load-test in isolation
+hermes plugins validate ./model-forge      # the catalog CI check
 ```
 
 MIT license. Built by [anai](https://anaisoftware.com).

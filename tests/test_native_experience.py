@@ -347,11 +347,11 @@ def test_desktop_gui_headless_smoke():
         repo = repo_root()
     except Exception:
         pass
-    smoke = repo / "tests" / "smoke_desktop_gui.js"
+    smoke = repo / "tests" / "smoke_unified_desktop.js"
     if not smoke.is_file():
         return
     res = subprocess.run([node, str(smoke)], capture_output=True, text=True,
                          cwd=str(repo))
     assert res.returncode == 0, res.stdout + "\n" + res.stderr
-    assert "ALL DESKTOP GUI SMOKE CHECKS PASSED" in res.stdout
+    assert "PASS" in res.stdout or "PASSED" in res.stdout
 

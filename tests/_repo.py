@@ -21,6 +21,6 @@ from pathlib import Path
 def repo_root() -> Path:
     here = Path(__file__).resolve()
     for cand in here.parents:
-        if (cand / "model-forge-providers").is_dir():
+        if (cand / "model-forge" / "providers").is_dir():
             return cand
     return here.parent.parent

@@ -798,7 +798,7 @@ def _load_providers_pkg(monkeypatch):
     providers_mod.register_provider = registered.append
     monkeypatch.setitem(sys.modules, "providers", providers_mod)
     monkeypatch.setitem(sys.modules, "providers.base", base_mod)
-    path = _REPO / "model-forge-providers" / "__init__.py"
+    path = _REPO / "model-forge" / "providers" / "__init__.py"
     spec = importlib.util.spec_from_file_location("mf_providers", str(path))
     mod = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, "mf_providers", mod)
@@ -1146,20 +1146,36 @@ def test_media_provider_vocabulary_matches_activate_hints(monkeypatch):
     # media_setup hints are exactly the names the media providers register
     # and the model-forge provider row uses — one vocabulary everywhere.
     _media_provider_fakes(monkeypatch)
+    vid_mod = sys.modules["agent.video_gen_provider"]
+    if not hasattr(vid_mod, "VideoGenProvider"):
+        vid_mod.VideoGenProvider = type("VideoGenProvider", (), {})
+    if not hasattr(vid_mod, "DEFAULT_ASPECT_RATIO"):
+        vid_mod.DEFAULT_ASPECT_RATIO = "landscape"
+    if not hasattr(vid_mod, "save_bytes_video"):
+        vid_mod.save_bytes_video = lambda raw, **kw: "/tmp/out.mp4"
     from model_forge import tools
 
-    def _load(pkg_dir, name):
-        path = _REPO / pkg_dir / "__init__.py"
-        spec = importlib.util.spec_from_file_location(name, str(path))
-        mod = importlib.util.module_from_spec(spec)
-        monkeypatch.setitem(sys.modules, name, mod)
-        spec.loader.exec_module(mod)
-        return mod
+    plugin_path = _REPO / "model-forge" / "__init__.py"
+    spec = importlib.util.spec_from_file_location(
+        "mf_unified_vocab", str(plugin_path),
+        submodule_search_locations=[str(_REPO / "model-forge")],
+    )
+    unified = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "mf_unified_vocab", unified)
+    spec.loader.exec_module(unified)
 
-    img = _load("model-forge-image", "provider_image")
-    vid = _load("model-forge-video", "provider_video")
-    assert img.ModelForgeImageGenProvider().name == tools._MEDIA_PROVIDER_NAME
-    assert vid.ModelForgeVideoGenProvider().name == tools._MEDIA_PROVIDER_NAME
+    registered_media: dict[str, object] = {}
+
+    class _FakeCtx:
+        def register_image_gen_provider(self, p):
+            registered_media["image"] = p
+
+        def register_video_gen_provider(self, p):
+            registered_media["video"] = p
+
+    unified._register_builtin_media_providers(_FakeCtx())
+    assert registered_media["image"].name == tools._MEDIA_PROVIDER_NAME
+    assert registered_media["video"].name == tools._MEDIA_PROVIDER_NAME
     mod, registered = _load_providers_pkg(monkeypatch)
     row = next(p for p in registered if p.name == "model-forge")
     assert row.name == tools._MEDIA_PROVIDER_NAME

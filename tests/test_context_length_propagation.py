@@ -23,7 +23,7 @@ from model_forge import facade, serve, tools
 
 
 def _load_providers_module():
-    path = Path(__file__).resolve().parent.parent / "model-forge-providers" / "__init__.py"
+    path = Path(__file__).resolve().parent.parent / "model-forge" / "providers" / "__init__.py"
     spec = importlib.util.spec_from_file_location("mf_providers_ctx_test", path)
     mod = importlib.util.module_from_spec(spec)
     # Stub Hermes core providers module if not installed in test venv

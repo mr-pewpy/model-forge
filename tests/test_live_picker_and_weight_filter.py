@@ -157,7 +157,7 @@ def _load_providers_module(monkeypatch):
     monkeypatch.setitem(sys.modules, "providers", providers_pkg)
     monkeypatch.setitem(sys.modules, "providers.base", base_mod)
 
-    pkg_path = Path(__file__).resolve().parent.parent / "model-forge-providers" / "__init__.py"
+    pkg_path = Path(__file__).resolve().parent.parent / "model-forge" / "providers" / "__init__.py"
     spec = importlib.util.spec_from_file_location("mf_providers_v211_test", pkg_path)
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader

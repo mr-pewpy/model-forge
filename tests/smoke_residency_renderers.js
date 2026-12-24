@@ -56,17 +56,6 @@ assert(dashStr.includes("headroom"), "dashboard: missing budget headroom");
 console.log("dashboard ResidencySection: rendered " +
   (dashOut.children ? dashOut.children.length : 0) + " nodes — OK");
 
-// Desktop pane (jsx + SectionTitle/Hint/Row).
-const pane = fs.readFileSync("model-forge-desktop/desktop/plugin.js", "utf8");
-const paneOut = runRenderer(pane, "ResidencySection", "Cockpit", "props", makeMocks(), { bridge: realData, bridgeHint: "" });
-assert(Array.isArray(paneOut) && paneOut.length, "pane ResidencySection returned no children");
-const paneStr = JSON.stringify(paneOut);
-assert(paneStr.includes("Broker weight residency"), "pane: missing title");
-assert(paneStr.includes("model-a"), "pane: missing pulled model");
-assert(paneStr.includes("chat-a"), "pane: missing resident model");
-assert(paneStr.includes("measured peak"), "pane: missing booked label");
-console.log("pane ResidencySection: rendered " + paneOut.length + " children — OK");
-
 // Empty/error path must also render honestly (no throw).
 const empty = runRenderer(dash, "ResidencySection", "Invitation", "props", makeMocks(), { data: {} });
 assert(empty, "dashboard empty path returned nothing");

@@ -29,7 +29,7 @@ try:
 except Exception:  # noqa: BLE001 — keep the literal path as the fallback
     pass
 PLUGIN_DIR = REPO / "model-forge"
-DESKTOP_PLUGIN_PATH = REPO / "model-forge-desktop" / "desktop" / "plugin.js"
+DESKTOP_PLUGIN_PATH = PLUGIN_DIR / "desktop" / "plugin.js"
 DASH_DIR = PLUGIN_DIR / "dashboard"
 MANIFEST_PATH = DASH_DIR / "manifest.json"
 BUNDLE_PATH = DASH_DIR / "dist" / "index.js"
@@ -798,9 +798,8 @@ def test_pane_resource_view_is_quiet_collapsed_and_manual(plugin):
     assert "Resource view (on-demand)" in src
     assert "useState(false)" in src
     assert 'if (!open && state.phase === "idle") load();' in src
-    # one snapshot through the existing read-only command bridge ...
-    assert "slash.exec" in src
-    assert "/model-forge resources" in src
+    # one snapshot through the read-only plugin REST bridge ...
+    assert 'ctx.rest("/resources")' in src
     # ... and a small manual refresh control (the only other load trigger)
     assert "Refresh (manual" in src
     # quiet by design: no timers, no polling, no animation machinery at all
