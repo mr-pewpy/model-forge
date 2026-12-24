@@ -26,8 +26,8 @@ _TOKEN_HOSTS = {
 
 def _get_secret(name: str) -> str:
     try:
-        from agent.secret_scope import get_secret_str
-        return get_secret_str(name, "")
+        from .sdk_runtime import get_secret
+        return get_secret(name, "")
     except Exception:  # outside a Hermes process (tests) — no secrets here
         return ""
 

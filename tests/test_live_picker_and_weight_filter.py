@@ -162,6 +162,8 @@ def _load_providers_module(monkeypatch):
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
     spec.loader.exec_module(mod)
+    for factory in mod.plugin.model_factories:
+        registered.append(factory(None))
     return mod, registered
 
 

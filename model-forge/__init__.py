@@ -22,7 +22,9 @@ import json
 import math
 import threading
 
-from .model_forge import schemas, tools
+from .model_forge import schemas, sdk_runtime, tools
+from hermes_sdk import CommandContext, HookContext, Plugin, Services, SetupContext, tool as sdk_tool
+from hermes_sdk.hooks import RequestApproval, ToolBlock, ToolProposed
 
 # The read-only JSON cockpit implementation (the Desktop pane's slash.exec
 # data door). Captured before the extended entry point below is installed as
@@ -641,137 +643,280 @@ def cockpit_command(raw_args: str = "") -> str:
 tools.cockpit_command = cockpit_command
 
 
-def register(ctx):
-    """Called once at startup by the Hermes plugin loader."""
-    ctx.register_tool(
-        name="model_forge_status",
-        toolset="model_forge",
-        schema=schemas.STATUS,
-        handler=tools.model_forge_status,
-    )
-    ctx.register_tool(
-        name="model_forge_browse",
-        toolset="model_forge",
-        schema=schemas.BROWSE,
-        handler=tools.model_forge_browse,
-    )
-    ctx.register_tool(
-        name="model_forge_target_add",
-        toolset="model_forge",
-        schema=schemas.TARGET_ADD,
-        handler=tools.model_forge_target_add,
-    )
-    ctx.register_tool(
-        name="model_forge_install",
-        toolset="model_forge",
-        schema=schemas.INSTALL,
-        handler=tools.model_forge_install,
-    )
-    ctx.register_tool(
-        name="model_forge_activate",
-        toolset="model_forge",
-        schema=schemas.ACTIVATE,
-        handler=tools.model_forge_activate,
-    )
-    ctx.register_tool(
-        name="model_forge_generate_media",
-        toolset="model_forge",
-        schema=schemas.GENERATE_MEDIA,
-        handler=tools.model_forge_generate_media,
-    )
-    ctx.register_tool(
-        name="model_forge_storage",
-        toolset="model_forge",
-        schema=schemas.STORAGE,
-        handler=tools.model_forge_storage,
-    )
-    ctx.register_tool(
-        name="model_forge_broker",
-        toolset="model_forge",
-        schema=schemas.BROKER,
-        handler=tools.model_forge_broker,
-    )
-    # Read-only cockpit data command: the Desktop cockpit pane renders this
-    # JSON (through the documented slash.exec door), and it doubles as the
-    # chat/CLI command surface on every surface commands work on (Desktop
-    # chat, Telegram, CLI/TUI): cockpit|models [modality]|storage return the
-    # JSON rows, status|browse [modality]|broker|claim|release render
-    # plain-text rows for chat. Read-only by design — mutating verbs are the
-    # tools above, which ride the human-approval gate through policy_hook.
-    ctx.register_command(
-        "model-forge",
-        tools.cockpit_command,
-        description=("Model Forge cockpit: compute targets, GPU hardware, "
-                     "declared + detected engines, model fit data, and model "
-                     "storage (read-only); the on-demand resource view "
-                     "(`storage resources`); plain-text status, browse and "
-                     "broker rows for chat."),
-        args_hint=("[cockpit|models [modality]|storage [resources]|resources|"
-                   "status|browse [modality]|broker|claim|release|swap|help]"),
-    )
-    # Policy gate: registering a compute target, rewriting the default model
-    # config, deleting a model-storage entry, and running a vendor engine
-    # installer (model_forge_install action=engine_install, execute=true) are
-    # user decisions, not model decisions. So is every tool call that would
-    # START an engine server process (rule_key
-    # model-forge:broker_server_start): a claim or swap that loads a
-    # process-engine model, a release whose restore re-loads one, and a media
-    # job whose lane claim or release would — tools.policy_hook escalates all
-    # of them to Hermes' human-approval gate (fail closed on denial or
-    # timeout).
-    ctx.register_hook("pre_tool_call", tools.policy_hook)
-    _register_builtin_media_providers(ctx)
+plugin = Plugin()
 
 
-def _register_builtin_media_providers(ctx) -> None:
-    """Register unified image_gen and video_gen providers inside the core
-    model-forge package so a single Plugin Store install natively supports
-    image_generate and video_generate (both OpenAI /v1 and raw ComfyUI /prompt)
-    without requiring extra companion packages. Safe no-op outside Hermes."""
-    if not (hasattr(ctx, "register_image_gen_provider")
-            and hasattr(ctx, "register_video_gen_provider")):
-        return
-    try:
-        from agent.image_gen_provider import (
-            DEFAULT_ASPECT_RATIO as IMG_DEFAULT_ASPECT,
-            ImageGenProvider,
-            error_response as img_error,
-            resolve_aspect_ratio,
-            save_b64_image,
-            success_response as img_success,
+@plugin.setup
+def _setup(ctx: SetupContext):
+    """Bind hermes_sdk Services for this plugin activation."""
+    sdk_runtime.bind_services(ctx.services)
+    return sdk_runtime.unbind_services
+
+
+def _compact_args(**kwargs) -> dict:
+    return {k: v for k, v in kwargs.items() if v is not None}
+
+
+@plugin.tool(toolset="model_forge")
+def model_forge_status() -> str:
+    """Report every compute target (this machine, a remote host, a cloud GPU)
+    with its GPUs, VRAM, RAM, running local inference engines, declared engine
+    endpoints, and installed model storage."""
+    return tools.model_forge_status({})
+
+
+@plugin.tool(toolset="model_forge")
+def model_forge_browse(
+    modality: str | None = None,
+    engine: str | None = None,
+    target: str | None = None,
+    query: str | None = None,
+    fresh: bool | str | None = None,
+) -> str:
+    """Browse local AI models by modality (chat, vision, ocr, image,
+    image_edit, video, 3d, music, sfx, voice_clone, world_model) with an
+    advisory hardware fit verdict for a compute target."""
+    return tools.model_forge_browse(
+        _compact_args(
+            modality=modality,
+            engine=engine,
+            target=target,
+            query=query,
+            fresh=fresh,
         )
-        from agent.video_gen_provider import (
-            DEFAULT_ASPECT_RATIO as VID_DEFAULT_ASPECT,
-            VideoGenProvider,
-            error_response as vid_error,
-            save_bytes_video,
-            success_response as vid_success,
-        )
-    except Exception:  # noqa: BLE001 — bare probe / test harness without agent
-        return
-    from .model_forge import media_providers as mp
+    )
 
-    def _read_media_setting(plugin_key: str, field: str, env_key: str) -> str:
-        val = ""
+
+@plugin.tool(toolset="model_forge")
+def model_forge_target_add(
+    id: str = "",
+    base_url: str = "",
+    action: str | None = None,
+    label: str | None = None,
+    kind: str | None = None,
+    vram_gb: int | float | None = None,
+    ram_gb: int | float | None = None,
+    vram_source: str | None = None,
+    ram_source: str | None = None,
+    note: str | None = None,
+    ssh_host: str | None = None,
+) -> str:
+    """Register or manage a compute target (add, preview, edit, remove, retest).
+    Writes ride the human-approval gate and fail closed on denial."""
+    args = _compact_args(
+        action=action,
+        label=label,
+        kind=kind,
+        vram_gb=vram_gb,
+        ram_gb=ram_gb,
+        vram_source=vram_source,
+        ram_source=ram_source,
+        note=note,
+        ssh_host=ssh_host,
+    )
+    if id:
+        args["id"] = id
+    if base_url:
+        args["base_url"] = base_url
+    return tools.model_forge_target_add(args)
+
+
+@plugin.tool(toolset="model_forge")
+def model_forge_install(
+    action: str | None = None,
+    model_id: str | None = None,
+    target: str | None = None,
+    engine: str | None = None,
+    execute: bool | None = None,
+    engine_model: str | None = None,
+    dest: str | None = None,
+    sha256: str | None = None,
+    job_id: str | None = None,
+) -> str:
+    """Pull/download a model on a compute target, provision an inference engine
+    (approval-gated), start/stop a local engine, or mark remote weights installed."""
+    return tools.model_forge_install(
+        _compact_args(
+            action=action,
+            model_id=model_id,
+            target=target,
+            engine=engine,
+            execute=execute,
+            engine_model=engine_model,
+            dest=dest,
+            sha256=sha256,
+            job_id=job_id,
+        )
+    )
+
+
+@plugin.tool(toolset="model_forge")
+def model_forge_activate(
+    model_id: str,
+    target: str | None = None,
+    surface: str | None = None,
+    engine_model: str | None = None,
+    facade: bool | None = None,
+    provider_name: str | None = None,
+    apply: bool | None = None,
+) -> str:
+    """Connect a running chat/vision/image/video model as Hermes' default on the
+    next session. Safe by default (plan-only unless apply=true, approval-gated)."""
+    return tools.model_forge_activate(
+        _compact_args(
+            model_id=model_id,
+            target=target,
+            surface=surface,
+            engine_model=engine_model,
+            facade=facade,
+            provider_name=provider_name,
+            apply=apply,
+        )
+    )
+
+
+@plugin.tool(toolset="model_forge")
+def model_forge_generate_media(
+    modality: str,
+    model: str | None = None,
+    prompt: str | None = None,
+    image: str | None = None,
+    target: str | None = None,
+    job_id: str | None = None,
+) -> str:
+    """Generate media (image, video, 3d, music, sfx) through a compute target."""
+    return tools.model_forge_generate_media(
+        _compact_args(
+            modality=modality,
+            model=model,
+            prompt=prompt,
+            image=image,
+            target=target,
+            job_id=job_id,
+        )
+    )
+
+
+@plugin.tool(toolset="model_forge")
+def model_forge_storage(
+    action: str | None = None,
+    entry: str | None = None,
+    target: str | None = None,
+) -> str:
+    """List or delete model weights on disk, or take an on-demand read-only
+    resource snapshot (action='resources')."""
+    return tools.model_forge_storage(
+        _compact_args(action=action, entry=entry, target=target)
+    )
+
+
+@plugin.tool(toolset="model_forge")
+def model_forge_broker(
+    action: str,
+    model_id: str | None = None,
+    modality: str | None = None,
+    scope_id: str | None = None,
+    target: str | None = None,
+    release: list[str] | str | None = None,
+    dry_run: bool | None = None,
+) -> str:
+    """Weight residency and workflow scopes on a compute target: status, claim,
+    release, plan, swap, and bench."""
+    return tools.model_forge_broker(
+        _compact_args(
+            action=action,
+            model_id=model_id,
+            modality=modality,
+            scope_id=scope_id,
+            target=target,
+            release=release,
+            dry_run=dry_run,
+        )
+    )
+
+
+@plugin.command(
+    "model-forge",
+    description=(
+        "Model Forge cockpit: compute targets, GPU hardware, declared + "
+        "detected engines, model fit data, and model storage (read-only); "
+        "the on-demand resource view (`storage resources`); plain-text "
+        "status, browse and broker rows for chat."
+    ),
+    args_hint=(
+        "[cockpit|models [modality]|storage [resources]|resources|"
+        "status|browse [modality]|broker|claim|release|swap|help]"
+    ),
+)
+def _model_forge_command(ctx: CommandContext, raw_args: str = "") -> str:
+    del ctx
+    return tools.cockpit_command(raw_args)
+
+
+@plugin.on(sdk_tool.before_call)
+def _policy_hook(ctx: HookContext, event: ToolProposed):
+    del ctx
+    verdict = tools.policy_hook(
+        event.tool_name,
+        dict(event.args) if event.args else {},
+        task_id=str(event.task_id or ""),
+    )
+    if not isinstance(verdict, dict):
+        return None
+    action = verdict.get("action")
+    if action == "approve":
+        return RequestApproval(
+            message=verdict.get("message"),
+            rule_key=verdict.get("rule_key"),
+        )
+    if action == "block":
+        return ToolBlock(
+            message=str(verdict.get("message") or "Blocked by Model Forge policy")
+        )
+    return None
+
+
+def _read_media_setting(
+    services: Services | None, plugin_key: str, field: str, env_key: str
+) -> str:
+    val = ""
+    alt = ("image_" if plugin_key.endswith("image") else "video_") + field
+    if services is not None:
         try:
-            from hermes_cli.config import load_config_readonly
-            cfg = load_config_readonly() or {}
-            entries = (cfg.get("plugins") or {}).get("entries") or {}
-            val = str(((entries.get(plugin_key) or {}).get("settings") or {})
-                      .get(field) or "")
-            if not val:
-                mf = ((entries.get("model-forge") or {}).get("settings") or {})
-                alt = ("image_" if plugin_key.endswith("image") else "video_") + field
-                val = str(mf.get(alt) or "")
-        except Exception:
+            raw = services.settings.get(alt, "")
+            if raw:
+                val = str(raw)
+        except Exception:  # noqa: BLE001
             val = ""
-        if not val:
-            try:
-                from agent.secret_scope import get_secret_str
-                val = get_secret_str(env_key, "")
-            except Exception:
-                val = ""
-        return val.rstrip("/")
+    if not val:
+        try:
+            cfg = sdk_runtime.load_config_readonly() or {}
+            entries = (cfg.get("plugins") or {}).get("entries") or {}
+            val = str(
+                ((entries.get(plugin_key) or {}).get("settings") or {}).get(field)
+                or ""
+            )
+            if not val:
+                mf = (entries.get("model-forge") or {}).get("settings") or {}
+                val = str(mf.get(alt) or "")
+        except Exception:  # noqa: BLE001
+            val = ""
+    if not val and env_key:
+        val = sdk_runtime.get_secret(env_key, "")
+    return val.rstrip("/")
+
+
+def _build_image_provider(services: Services):
+    """Build the unified Model Forge image_gen provider via hermes_sdk.providers."""
+    from hermes_sdk.providers import (
+        DEFAULT_ASPECT_RATIO as IMG_DEFAULT_ASPECT,
+        ImageGenProvider,
+        error_response as img_error,
+        image_result as img_success,
+        resolve_aspect_ratio,
+        save_b64_image,
+    )
+    from .model_forge import media_providers as mp
 
     class _UnifiedImageProvider(ImageGenProvider):
         @property
@@ -785,61 +930,127 @@ def _register_builtin_media_providers(ctx) -> None:
         def is_available(self) -> bool:
             return True
 
-        def generate(self, prompt: str, aspect_ratio: str = IMG_DEFAULT_ASPECT,
-                     *, image_url=None, reference_image_urls=None, **kwargs):
+        def generate(
+            self,
+            prompt: str,
+            aspect_ratio: str = IMG_DEFAULT_ASPECT,
+            *,
+            image_url=None,
+            reference_image_urls=None,
+            **kwargs,
+        ):
             text = (prompt or "").strip()
             aspect = resolve_aspect_ratio(aspect_ratio)
             if not text:
-                return img_error(error="Prompt is required",
-                                 error_type="invalid_argument",
-                                 provider=self.name, aspect_ratio=aspect)
-            base = _read_media_setting("model-forge-image", "base_url",
-                                       "MODEL_FORGE_IMAGE_BASE_URL")
+                return img_error(
+                    error="Prompt is required",
+                    error_type="invalid_argument",
+                    provider=self.name,
+                    aspect_ratio=aspect,
+                )
+            base = _read_media_setting(
+                services,
+                "model-forge-image",
+                "base_url",
+                "MODEL_FORGE_IMAGE_BASE_URL",
+            )
             if not base:
                 return img_error(
-                    error=("no images endpoint configured — open Model Forge "
-                           "and set an image engine or ComfyUI URL"),
-                    error_type="missing_credentials", provider=self.name,
-                    prompt=text, aspect_ratio=aspect)
-            model_id = str(kwargs.get("model") or _read_media_setting(
-                "model-forge-image", "default_model", "") or "")
+                    error=(
+                        "no images endpoint configured — open Model Forge "
+                        "and set an image engine or ComfyUI URL"
+                    ),
+                    error_type="missing_credentials",
+                    provider=self.name,
+                    prompt=text,
+                    aspect_ratio=aspect,
+                )
+            model_id = str(
+                kwargs.get("model")
+                or _read_media_setting(
+                    services, "model-forge-image", "default_model", ""
+                )
+                or ""
+            )
             if mp.detect_media_protocol(base, kind="image") == "comfyui":
                 res = mp.run_comfyui_media(
-                    base, text, kind="image", model=model_id,
-                    aspect_ratio=aspect, image_url=str(image_url or ""),
+                    base,
+                    text,
+                    kind="image",
+                    model=model_id,
+                    aspect_ratio=aspect,
+                    image_url=str(image_url or ""),
                     reference_image_urls=reference_image_urls,
                 )
                 if not res.get("ok"):
-                    return img_error(error=str(res.get("error")),
-                                     error_type="api_error",
-                                     provider=self.name, prompt=text,
-                                     aspect_ratio=aspect)
-                saved = str(save_b64_image(mp.encode_b64(res["bytes"]),
-                                           extension=res.get("ext") or "png"))
-                return img_success(image=saved, model=str(res.get("model") or ""),
-                                   prompt=text, aspect_ratio=aspect,
-                                   modality="image" if image_url else "text",
-                                   provider=self.name)
+                    return img_error(
+                        error=str(res.get("error")),
+                        error_type="api_error",
+                        provider=self.name,
+                        prompt=text,
+                        aspect_ratio=aspect,
+                    )
+                saved = str(
+                    save_b64_image(
+                        mp.encode_b64(res["bytes"]),
+                        extension=res.get("ext") or "png",
+                    )
+                )
+                return img_success(
+                    image=saved,
+                    model=str(res.get("model") or ""),
+                    prompt=text,
+                    aspect_ratio=aspect,
+                    modality="image" if image_url else "text",
+                    provider=self.name,
+                )
             try:
                 out = mp.openai_generate_image_stdlib(
-                    base, text, model=model_id,
+                    base,
+                    text,
+                    model=model_id,
                     extra_body=({"image_url": str(image_url)} if image_url else None),
                 )
                 image = out.get("url") or ""
                 if not image and out.get("b64_json"):
                     image = str(save_b64_image(str(out["b64_json"])))
                 if not image:
-                    return img_error(error="engine returned no image data",
-                                     error_type="api_error", provider=self.name,
-                                     prompt=text, aspect_ratio=aspect)
-                return img_success(image=image, model=str(out.get("model") or model_id),
-                                   prompt=text, aspect_ratio=aspect,
-                                   modality="image" if image_url else "text",
-                                   provider=self.name)
+                    return img_error(
+                        error="engine returned no image data",
+                        error_type="api_error",
+                        provider=self.name,
+                        prompt=text,
+                        aspect_ratio=aspect,
+                    )
+                return img_success(
+                    image=image,
+                    model=str(out.get("model") or model_id),
+                    prompt=text,
+                    aspect_ratio=aspect,
+                    modality="image" if image_url else "text",
+                    provider=self.name,
+                )
             except Exception as exc:  # noqa: BLE001
-                return img_error(error=f"model-forge image generation failed: {exc}",
-                                 error_type="api_error", provider=self.name,
-                                 prompt=text, aspect_ratio=aspect)
+                return img_error(
+                    error=f"model-forge image generation failed: {exc}",
+                    error_type="api_error",
+                    provider=self.name,
+                    prompt=text,
+                    aspect_ratio=aspect,
+                )
+
+    return _UnifiedImageProvider()
+
+
+def _build_video_provider(services: Services):
+    """Build the unified Model Forge video_gen provider via hermes_sdk.providers."""
+    from hermes_sdk.providers import (
+        DEFAULT_ASPECT_RATIO as VID_DEFAULT_ASPECT,
+        VideoGenProvider,
+        video_error as vid_error,
+        video_result as vid_success,
+    )
+    from .model_forge import media_providers as mp
 
     class _UnifiedVideoProvider(VideoGenProvider):
         @property
@@ -856,51 +1067,106 @@ def _register_builtin_media_providers(ctx) -> None:
         def generate(self, prompt: str, **kwargs):
             text = (prompt or "").strip()
             aspect = str(kwargs.get("aspect_ratio") or VID_DEFAULT_ASPECT)
-            base = _read_media_setting("model-forge-video", "base_url",
-                                       "MODEL_FORGE_VIDEO_BASE_URL")
+            base = _read_media_setting(
+                services,
+                "model-forge-video",
+                "base_url",
+                "MODEL_FORGE_VIDEO_BASE_URL",
+            )
             if not base:
                 return vid_error(
-                    error=("no video endpoint configured — open Model Forge "
-                           "and set a video engine or ComfyUI URL"),
-                    error_type="missing_credentials", provider=self.name,
-                    prompt=text, aspect_ratio=aspect)
-            model_id = str(kwargs.get("model") or _read_media_setting(
-                "model-forge-video", "default_model", "") or "")
+                    error=(
+                        "no video endpoint configured — open Model Forge "
+                        "and set a video engine or ComfyUI URL"
+                    ),
+                    error_type="missing_credentials",
+                    provider=self.name,
+                    prompt=text,
+                    aspect_ratio=aspect,
+                )
+            model_id = str(
+                kwargs.get("model")
+                or _read_media_setting(
+                    services, "model-forge-video", "default_model", ""
+                )
+                or ""
+            )
             image_url = str(kwargs.get("image_url") or "")
+            media_dir = None
+            try:
+                media_dir = services.media_dir("videos")
+            except Exception:  # noqa: BLE001
+                media_dir = None
             if mp.detect_media_protocol(base, kind="video") == "comfyui":
                 res = mp.run_comfyui_media(
-                    base, text, kind="video", model=model_id,
-                    aspect_ratio=aspect, duration=kwargs.get("duration"),
+                    base,
+                    text,
+                    kind="video",
+                    model=model_id,
+                    aspect_ratio=aspect,
+                    duration=kwargs.get("duration"),
                     image_url=image_url,
                 )
                 if not res.get("ok"):
-                    return vid_error(error=str(res.get("error")),
-                                     error_type="api_error",
-                                     provider=self.name, prompt=text,
-                                     aspect_ratio=aspect)
-                saved = str(save_bytes_video(res["bytes"],
-                                             extension=res.get("ext") or "mp4"))
-                return vid_success(video=saved, model=str(res.get("model") or ""),
-                                   prompt=text,
-                                   modality="image" if image_url else "text",
-                                   aspect_ratio=aspect, duration=0,
-                                   provider=self.name)
+                    return vid_error(
+                        error=str(res.get("error")),
+                        error_type="api_error",
+                        provider=self.name,
+                        prompt=text,
+                        aspect_ratio=aspect,
+                    )
+                saved = str(
+                    sdk_runtime.save_video_bytes(
+                        res["bytes"],
+                        extension=res.get("ext") or "mp4",
+                        media_dir=media_dir,
+                    )
+                )
+                return vid_success(
+                    video=saved,
+                    model=str(res.get("model") or ""),
+                    prompt=text,
+                    modality="image" if image_url else "text",
+                    aspect_ratio=aspect,
+                    duration=0,
+                    provider=self.name,
+                )
             try:
                 out = mp.openai_generate_video_stdlib(
-                    base, text, model=model_id, image_url=image_url,
-                    aspect_ratio=aspect, duration=kwargs.get("duration"),
+                    base,
+                    text,
+                    model=model_id,
+                    image_url=image_url,
+                    aspect_ratio=aspect,
+                    duration=kwargs.get("duration"),
                 )
-                saved = str(save_bytes_video(out["bytes"],
-                                             extension=out.get("ext") or "mp4"))
-                return vid_success(video=saved, model=str(out.get("model") or model_id),
-                                   prompt=text,
-                                   modality="image" if image_url else "text",
-                                   aspect_ratio=aspect, duration=0,
-                                   provider=self.name)
+                saved = str(
+                    sdk_runtime.save_video_bytes(
+                        out["bytes"],
+                        extension=out.get("ext") or "mp4",
+                        media_dir=media_dir,
+                    )
+                )
+                return vid_success(
+                    video=saved,
+                    model=str(out.get("model") or model_id),
+                    prompt=text,
+                    modality="image" if image_url else "text",
+                    aspect_ratio=aspect,
+                    duration=0,
+                    provider=self.name,
+                )
             except Exception as exc:  # noqa: BLE001
-                return vid_error(error=f"model-forge video generation failed: {exc}",
-                                 error_type="api_error", provider=self.name,
-                                 prompt=text, aspect_ratio=aspect)
+                return vid_error(
+                    error=f"model-forge video generation failed: {exc}",
+                    error_type="api_error",
+                    provider=self.name,
+                    prompt=text,
+                    aspect_ratio=aspect,
+                )
 
-    ctx.register_image_gen_provider(_UnifiedImageProvider())
-    ctx.register_video_gen_provider(_UnifiedVideoProvider())
+    return _UnifiedVideoProvider()
+
+
+plugin.provider(_build_image_provider)
+plugin.provider(_build_video_provider)

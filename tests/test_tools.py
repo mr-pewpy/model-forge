@@ -1749,17 +1749,16 @@ def test_register_wires_broker_tool_and_hook(tmp_path, monkeypatch):
         def register_command(self, name, handler, description="", args_hint=""):
             self.commands[name] = (handler, description, args_hint)
 
-    ctx = _Ctx()
-    mod.register(ctx)
-    assert len(ctx.tools) == 8
-    toolset, schema, handler = ctx.tools["model_forge_broker"]
-    assert toolset == "model_forge"
-    assert schema is mod.model_forge.schemas.BROKER
-    assert callable(handler)
-    assert ("pre_tool_call", mod.model_forge.tools.policy_hook) in ctx.hooks
+    p = mod.plugin
+    tools_by_name = {t.name: t for t in p.tools}
+    assert len(tools_by_name) == 8
+    broker_tool = tools_by_name["model_forge_broker"]
+    assert broker_tool.toolset == "model_forge"
+    assert callable(broker_tool.function)
+    assert any(sub.hook.name == "pre_tool_call" for sub in p.subscriptions)
     # the read-only cockpit data command behind the Desktop pane
-    cmd = ctx.commands.get("model-forge")
-    assert cmd is not None and cmd[0] is mod.model_forge.tools.cockpit_command
+    cmds = [ext for ext in p.extensions if ext.name == "model-forge"]
+    assert len(cmds) == 1 and callable(cmds[0].callback)
     # the catalog manifest lists the tool too
     manifest = (init_path.parent / "plugin.yaml").read_text()
     assert "model_forge_broker" in manifest

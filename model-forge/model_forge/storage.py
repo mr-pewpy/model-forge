@@ -44,11 +44,11 @@ def storage_roots(home: Path | None = None) -> list[StorageRoot]:
     """Candidate roots: the plugin's downloads dir, plus the engine-managed
     model directories under the user home. Absent roots are fine here — the
     listing skips them fail-soft."""
-    from plugins.plugin_storage import plugin_data_dir
+    from .sdk_runtime import get_data_dir
     home = Path(home) if home is not None else Path.home()
     return [
         StorageRoot("plugin-downloads", "Model Forge downloads directory",
-                    plugin_data_dir("model-forge") / _DOWNLOAD_SUBDIR),
+                    get_data_dir("model-forge") / _DOWNLOAD_SUBDIR),
         StorageRoot("ollama-models", "Ollama models directory",
                     home / ".ollama" / "models"),
         StorageRoot("huggingface-hub", "Hugging Face hub cache",

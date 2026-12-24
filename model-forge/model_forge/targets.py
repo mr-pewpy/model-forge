@@ -74,8 +74,8 @@ def default_local() -> ComputeTarget:
 def _store_path(base_dir: Path | None) -> Path:
     if base_dir is not None:
         return Path(base_dir) / _FILE
-    from plugins.plugin_storage import plugin_data_dir
-    return plugin_data_dir("model-forge") / _FILE
+    from .sdk_runtime import get_data_dir
+    return get_data_dir("model-forge") / _FILE
 
 
 def load_targets(base_dir: Path | None = None) -> list[ComputeTarget]:
@@ -102,11 +102,8 @@ def load_targets(base_dir: Path | None = None) -> list[ComputeTarget]:
 def _settings_targets() -> list[ComputeTarget]:
     """Targets declared in Desktop settings (config_schema targets_json)."""
     try:
-        from hermes_cli.config import load_config_readonly
-        cfg = load_config_readonly() or {}
-        entries = (cfg.get("plugins") or {}).get("entries") or {}
-        settings = (entries.get("model-forge") or {}).get("settings") or {}
-        rows = settings.get("targets_json") or []
+        from .sdk_runtime import get_setting
+        rows = get_setting("targets_json", []) or []
         out = []
         for t in rows:
             if isinstance(t, dict) and t.get("id") and t.get("base_url"):
@@ -203,7 +200,7 @@ def _config_io(config_loader=None, config_saver=None):
     unit tests)."""
     if config_loader is not None and config_saver is not None:
         return config_loader, config_saver
-    from hermes_cli.config import load_config, save_config
+    from .sdk_runtime import load_config, save_config
     return config_loader or load_config, config_saver or save_config
 
 

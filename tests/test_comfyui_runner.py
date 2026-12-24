@@ -418,11 +418,13 @@ def test_run_reports_a_refused_image_url_as_honest_failure(monkeypatch):
 
 
 def test_url_safety_runtime_verdict_wins(monkeypatch):
+    from model_forge import sdk_runtime
     # a refusal stands even where the fallback floor would allow (public IP)
-    _install_fake_url_safety(monkeypatch, lambda u: False)
+    monkeypatch.setattr(sdk_runtime, "get_services", lambda: object())
+    monkeypatch.setattr(sdk_runtime, "check_url_safe", lambda u: False)
     assert comfyui._url_is_safe("https://93.184.216.34/a.png") is False
     # and a policy allow (config opt-in) is honoured over the floor
-    _install_fake_url_safety(monkeypatch, lambda u: True)
+    monkeypatch.setattr(sdk_runtime, "check_url_safe", lambda u: True)
     assert comfyui._url_is_safe("http://10.0.0.5/a.png") is True
 
 

@@ -1,7 +1,7 @@
 name: model-forge-providers
 kind: model-provider
-version: 2.3.0
-requires_hermes: ">=0.23.0"
+version: 3.0.0
+requires_hermes: ">=1.1.0"
 description: >-
   Curated local & LAN model-provider profiles for Model Forge (Strata, Project
   Maya) — run Hermes chat on local MoE engines with keyless /model routing,

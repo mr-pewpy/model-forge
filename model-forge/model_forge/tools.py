@@ -310,7 +310,7 @@ def sync_legacy_providers_in_config(*, base_url: str,
                                     live_models: dict[str, dict],
                                     default_model: str) -> list[str]:
     """Load config.yaml, sync matching legacy ``providers:`` entries, and save."""
-    from hermes_cli.config import load_config, save_config
+    from .sdk_runtime import load_config, save_config
     cfg = load_config()
     synced = sync_legacy_providers(
         cfg, base_url=base_url, live_models=live_models,
@@ -325,7 +325,7 @@ def write_custom_provider_entry(entry: dict, *, prune_models: bool = False,
     """Register the entry in config.yaml's ``custom_providers`` list (the
     /model discovery surface) and save. Raises on config failure — callers
     report the failure honestly instead of hiding it."""
-    from hermes_cli.config import load_config, save_config
+    from .sdk_runtime import load_config, save_config
     cfg = load_config()
     rows, merged = merge_custom_provider_entry(
         entry, cfg.get("custom_providers"),
@@ -344,7 +344,7 @@ def write_auxiliary_vision(model: str, base_url: str) -> dict:
     so ``auxiliary.vision.model`` would create three nested nodes instead of
     the flat ``auxiliary: {vision: {model: ...}}`` Hermes reads. Raises on
     config failure — callers report it honestly instead of hiding it."""
-    from hermes_cli.config import load_config, save_config
+    from .sdk_runtime import load_config, save_config
     cfg = load_config()
     auxiliary = cfg.get("auxiliary")
     if not isinstance(auxiliary, dict):
@@ -378,7 +378,7 @@ def write_media_provider_config(surface: str, *, base_url: str,
     if spec is None:
         raise ValueError(f"unsupported media surface: {surface!r}")
     section_key, plugin_key = spec
-    from hermes_cli.config import load_config, save_config
+    from .sdk_runtime import load_config, save_config
     cfg = load_config()
     section = cfg.get(section_key)
     if not isinstance(section, dict):
@@ -435,7 +435,7 @@ def _read_active_wiring() -> dict:
     default chat model/provider, auxiliary vision, image_gen/video_gen backends,
     and custom_providers names. Never raises and never returns credentials."""
     try:
-        from hermes_cli.config import load_config_readonly
+        from .sdk_runtime import load_config_readonly
         cfg = load_config_readonly() or {}
     except Exception:  # noqa: BLE001 — fail soft outside Hermes
         return {"ok": False}
@@ -1142,7 +1142,7 @@ def _settings_engines() -> list[dict]:
     settings row must never sink a tool call); anything unusual in the config
     read degrades to "no declared engines", never an error. Stdlib-only."""
     try:
-        from hermes_cli.config import load_config_readonly
+        from .sdk_runtime import load_config_readonly
         cfg = load_config_readonly() or {}
         entries = (cfg.get("plugins") or {}).get("entries") or {}
         settings = (entries.get("model-forge") or {}).get("settings") or {}
@@ -1656,7 +1656,7 @@ def _current_custom_providers() -> list[dict]:
     an unreadable config reads as no providers, so an activation never crashes
     on config access."""
     try:
-        from hermes_cli.config import load_config
+        from .sdk_runtime import load_config
         cfg = load_config() or {}
         rows = cfg.get("custom_providers")
         return ([r for r in rows if isinstance(r, dict)]
@@ -1943,7 +1943,7 @@ def _confirm_engine(engine_id: str) -> dict:
 
 def _managed_engines_dir():
     from pathlib import Path
-    from plugins.plugin_storage import plugin_data_dir
+    from .sdk_runtime import get_data_dir as plugin_data_dir
     d = Path(plugin_data_dir("model-forge")) / "engines"
     d.mkdir(parents=True, exist_ok=True)
     return d
@@ -3393,7 +3393,7 @@ def model_forge_install(args: dict | None = None, **kwargs) -> str:
         elif plan.get("action") == "hf_download":
             dest = str(args.get("dest") or "")
             if not dest:
-                from plugins.plugin_storage import plugin_data_dir
+                from .sdk_runtime import get_data_dir as plugin_data_dir
                 dest = str(plugin_data_dir("model-forge")
                            / plan["dest_default"])
             started = pull.start_download(plan["url"], dest,
@@ -3610,7 +3610,7 @@ def model_forge_activate(args: dict | None = None, **kwargs) -> str:
                         plan["error"] = f"{type(exc).__name__}: {exc}"
                 else:
                     try:
-                        from hermes_cli.model_setup import persist_model_selection
+                        from .sdk_runtime import persist_model_selection
                         saved = persist_model_selection(
                             plan["model"], plan["provider"],
                             base_url=plan["base_url"],
@@ -3806,7 +3806,7 @@ def _local_assets_dir() -> str:
     """Dir the runner stashes uploaded image references under (``uploads/``).
     The plugin data dir, with an honest temp fallback when it is unavailable."""
     try:
-        from plugins.plugin_storage import plugin_data_dir
+        from .sdk_runtime import get_data_dir as plugin_data_dir
         d = plugin_data_dir("model-forge") / "media"
         d.mkdir(parents=True, exist_ok=True)
         return str(d)
@@ -4433,7 +4433,7 @@ def _save_generated_audio(modality: str, raw: bytes,
     """Persist a non-JSON generation response under the plugin data dir
     (model-forge/media/) and return the path."""
     from pathlib import Path
-    from plugins.plugin_storage import plugin_data_dir
+    from .sdk_runtime import get_data_dir as plugin_data_dir
     media_dir = plugin_data_dir("model-forge") / "media"
     media_dir.mkdir(parents=True, exist_ok=True)
     name = f"{modality}-{uuid.uuid4().hex[:12]}" \
@@ -4728,7 +4728,7 @@ def _as_data_url(value: str) -> str:
         return value
     if value.startswith("file://"):
         value = value[len("file://"):]
-    from agent.file_safety import raise_if_read_blocked
+    from .sdk_runtime import raise_if_read_blocked
     raise_if_read_blocked(value)
     import base64
     from pathlib import Path

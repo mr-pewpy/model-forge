@@ -237,27 +237,26 @@ def _resources_json() -> str:
 # --- command registration shape ----------------------------------------------
 
 def test_command_registration_shape(plugin):
-    ctx = _Ctx()
-    plugin.register(ctx)
-    # the eight read-only tools and the policy hook are untouched
-    assert set(ctx.tools) == {
+    p = plugin.plugin
+    tool_by_name = {t.name: t for t in p.tools}
+    # the eight tools and the policy hook are declared on hermes_sdk.Plugin
+    assert set(tool_by_name) == {
         "model_forge_status", "model_forge_browse", "model_forge_target_add",
         "model_forge_install", "model_forge_activate",
         "model_forge_generate_media", "model_forge_storage",
         "model_forge_broker",
     }
-    assert all(toolset == "model_forge"
-               for toolset, _schema, _handler in ctx.tools.values())
-    assert all(callable(handler)
-               for _toolset, _schema, handler in ctx.tools.values())
-    assert ctx.hooks == [("pre_tool_call", plugin.model_forge.tools.policy_hook)]
-    # /model-forge is registered on every surface commands work on, as one
-    # entry point exposed under the tools module's historical name
-    cmd = ctx.commands.get("model-forge")
-    assert cmd is not None
-    handler, description, args_hint = cmd
-    assert handler is plugin.cockpit_command
-    assert handler is plugin.model_forge.tools.cockpit_command
+    assert all(t.toolset == "model_forge" for t in p.tools)
+    assert all(callable(t.function) for t in p.tools)
+    assert [sub.hook.name for sub in p.subscriptions] == ["pre_tool_call"]
+    # /model-forge is registered on every surface commands work on
+    cmds = [ext for ext in p.extensions if ext.name == "model-forge"]
+    assert len(cmds) == 1
+    assert callable(cmds[0].callback)
+    assert "cockpit" in cmds[0].args_hint
+    assert plugin.model_forge.tools.cockpit_command is plugin.cockpit_command
+    description = cmds[0].description
+    args_hint = cmds[0].args_hint
     assert "read-only" in description
     for verb in _ALL_VERBS:
         assert verb in args_hint

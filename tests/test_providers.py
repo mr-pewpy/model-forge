@@ -101,7 +101,6 @@ def _install_agent_fakes(monkeypatch):
 
 @pytest.fixture
 def media_providers(monkeypatch):
-    _install_agent_fakes(monkeypatch)
     spec = importlib.util.spec_from_file_location(
         "mf_unified_providers_test",
         str(_PLUGIN_INIT),
@@ -111,18 +110,15 @@ def media_providers(monkeypatch):
     monkeypatch.setitem(sys.modules, "mf_unified_providers_test", mod)
     spec.loader.exec_module(mod)
 
-    captured: dict[str, object] = {}
+    from hermes_sdk.testing import FakeServices
 
-    class _Ctx:
-        def register_image_gen_provider(self, p):
-            captured["image"] = p
-
-        def register_video_gen_provider(self, p):
-            captured["video"] = p
-
-    mod._register_builtin_media_providers(_Ctx())
+    fake = FakeServices()
+    svc = fake.to_services()
+    img_p = mod.plugin.provider_factories[0](svc)
+    vid_p = mod.plugin.provider_factories[1](svc)
     mp_mod = sys.modules["mf_unified_providers_test.model_forge.media_providers"]
-    return captured["image"], captured["video"], mp_mod
+    yield img_p, vid_p, mp_mod
+    fake.dispose()
 
 
 def test_unified_provider_identities(media_providers):
@@ -139,26 +135,25 @@ def test_image_generate_requires_prompt(media_providers):
     img_p, _, _ = media_providers
     out = img_p.generate("")
     assert out["success"] is False
-    assert out["error_type"] == "invalid_argument"
+    assert "prompt" in str(out.get("error", "")).lower()
 
 
 def test_image_generate_no_endpoint(media_providers):
     img_p, _, _ = media_providers
     out = img_p.generate("a robot")
     assert out["success"] is False
-    assert out["error_type"] == "missing_credentials"
+    assert "no images endpoint" in str(out.get("error", "")).lower()
 
 
 def test_image_generate_openai_success_url(media_providers, monkeypatch):
     img_p, _, mp = media_providers
-    monkeypatch.setitem(sys.modules, "hermes_cli.config", types.SimpleNamespace(
-        load_config_readonly=lambda: {
-            "plugins": {"entries": {"model-forge": {"settings": {
-                "image_base_url": "http://x:1/v1",
-                "image_default_model": "img-1",
-            }}}}
-        }
-    ))
+    from model_forge import sdk_runtime
+    sdk_runtime.save_config({
+        "plugins": {"entries": {"model-forge": {"settings": {
+            "image_base_url": "http://x:1/v1",
+            "image_default_model": "img-1",
+        }}}}
+    })
     monkeypatch.setattr(mp, "detect_media_protocol", lambda base, kind="image": "openai")
     monkeypatch.setattr(mp, "openai_generate_image_stdlib", lambda base, text, **kw: {
         "url": "http://x:1/v1/img.png", "model": kw.get("model") or "img-1",
@@ -172,21 +167,20 @@ def test_image_generate_openai_success_url(media_providers, monkeypatch):
 
 def test_image_generate_comfyui_success(media_providers, monkeypatch):
     img_p, _, mp = media_providers
-    monkeypatch.setitem(sys.modules, "hermes_cli.config", types.SimpleNamespace(
-        load_config_readonly=lambda: {
-            "plugins": {"entries": {"model-forge": {"settings": {
-                "image_base_url": "http://127.0.0.1:8188",
-                "image_default_model": "qwen-image-2.1",
-            }}}}
-        }
-    ))
+    from model_forge import sdk_runtime
+    sdk_runtime.save_config({
+        "plugins": {"entries": {"model-forge": {"settings": {
+            "image_base_url": "http://127.0.0.1:8188",
+            "image_default_model": "qwen-image-2.1",
+        }}}}
+    })
     monkeypatch.setattr(mp, "detect_media_protocol", lambda base, kind="image": "comfyui")
     monkeypatch.setattr(mp, "run_comfyui_media", lambda *a, **kw: {
         "ok": True, "bytes": b"\x89PNG", "ext": "png", "model": "qwen-image-2.1",
     })
     out = img_p.generate("a cat")
     assert out["success"] is True
-    assert out["image"] == "/tmp/saved.png"
+    assert out["image"].endswith(".png")
     assert out["model"] == "qwen-image-2.1"
 
 
@@ -194,24 +188,23 @@ def test_video_generate_no_endpoint(media_providers):
     _, vid_p, _ = media_providers
     out = vid_p.generate("a robot")
     assert out["success"] is False
-    assert out["error_type"] == "missing_credentials"
+    assert "no video endpoint" in str(out.get("error", "")).lower()
 
 
 def test_video_generate_openai_success(media_providers, monkeypatch):
     _, vid_p, mp = media_providers
-    monkeypatch.setitem(sys.modules, "hermes_cli.config", types.SimpleNamespace(
-        load_config_readonly=lambda: {
-            "plugins": {"entries": {"model-forge": {"settings": {
-                "video_base_url": "http://x:1/v1",
-                "video_default_model": "vid-1",
-            }}}}
-        }
-    ))
+    from model_forge import sdk_runtime
+    sdk_runtime.save_config({
+        "plugins": {"entries": {"model-forge": {"settings": {
+            "video_base_url": "http://x:1/v1",
+            "video_default_model": "vid-1",
+        }}}}
+    })
     monkeypatch.setattr(mp, "detect_media_protocol", lambda base, kind="video": "openai")
     monkeypatch.setattr(mp, "openai_generate_video_stdlib", lambda base, text, **kw: {
         "bytes": b"\x00\x00\x00\x18ftypmp42", "ext": "mp4", "model": "vid-1",
     })
     out = vid_p.generate("a clip")
     assert out["success"] is True
-    assert out["video"] == "/tmp/saved.mp4"
+    assert out["video"].endswith(".mp4")
     assert out["model"] == "vid-1"

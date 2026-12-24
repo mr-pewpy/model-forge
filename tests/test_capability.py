@@ -803,6 +803,8 @@ def _load_providers_pkg(monkeypatch):
     mod = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, "mf_providers", mod)
     spec.loader.exec_module(mod)
+    for factory in mod.plugin.model_factories:
+        registered.append(factory(None))
     return mod, registered
 
 
@@ -919,11 +921,12 @@ def test_providers_capabilities_honest_against_registry(monkeypatch):
 def test_providers_fetch_models_curated_plus_live(monkeypatch):
     mod, registered = _load_providers_pkg(monkeypatch)
     profile = next(p for p in registered if p.name == "model-forge")
-    cfg_mod = _fake_config_store(monkeypatch, {
+    initial_cfg = {
         "plugins": {"entries": {"model-forge": {"settings": {
             "engines_json": [{"label": "Workstation vLLM",
                               "base_url": "http://gpu-box.example.com:8000"}],
-        }}}}})
+        }}}}}
+    mod._write_config(initial_cfg)
     monkeypatch.delenv("MODEL_FORGE_BASE_URL", raising=False)
     # fake engines: the declared endpoint serves two extra model ids
     served = {"http://gpu-box.example.com:8000":
@@ -939,11 +942,11 @@ def test_providers_fetch_models_curated_plus_live(monkeypatch):
     monkeypatch.setattr(mod, "_probe_served_models",
                         lambda root, timeout=8.0:
                         ["served-here"] if "8080" in root else served.get(root))
-    before = json.loads(json.dumps(cfg_mod.state))
+    before = mod._read_config()
     got = profile.fetch_models(base_url="http://gpu-box.example.com:8080/v1")
     assert "served-here" in got and "extra-live-model" in got
     # a fetch never mutates config
-    assert cfg_mod.state == before
+    assert mod._read_config() == before
 
 
 def test_providers_fetch_models_falls_back_when_fetch_fails(monkeypatch):
@@ -973,19 +976,17 @@ def test_providers_setup_flow_persists_and_registers(monkeypatch, capsys):
         {"name": "gpu-box",
          "base_url": "http://gpu-box.example.com:8080/v1",
          "models": {"glm-maya-s": {}}}]}
-    setup = _fake_model_setup(monkeypatch)
-    cfg_mod = _fake_config_store(monkeypatch, cfg)
+    mod._write_config(cfg)
     # typed catalog id resolves to the served id the entry declares
     monkeypatch.setattr(mod, "_read_line", lambda prompt: "glm-5.3-flash")
     saved = mod.model_forge_setup_flow(cfg)
-    assert saved == {"default": "glm-maya-s", "provider": "custom:gpu-box"}
-    call = setup.calls[0]
-    assert call["model"] == "glm-maya-s"
-    assert call["provider"] == "custom:gpu-box"
-    assert call["base_url"] == "http://gpu-box.example.com:8080/v1"
-    assert call["api_mode"] == "chat_completions"
+    assert saved["default"] == "glm-maya-s"
+    assert saved["provider"] == "custom:gpu-box"
+    assert saved["base_url"] == "http://gpu-box.example.com:8080/v1"
+    assert saved["api_mode"] == "chat_completions"
     # the custom_providers registration is re-merged (idempotent, declared)
-    assert "glm-maya-s" in cfg_mod.state["custom_providers"][0]["models"]
+    persisted = mod._read_config()
+    assert "glm-maya-s" in persisted["custom_providers"][0]["models"]
     out = capsys.readouterr().out
     # reuses Model Forge's own browse/install/activate verbs
     for verb in ("model_forge_browse", "model_forge_install",
@@ -1019,15 +1020,13 @@ def test_providers_setup_flow_refuses_unserved_model(monkeypatch, capsys):
 
 def test_providers_setup_flow_number_pick(monkeypatch, capsys):
     mod, _ = _load_providers_pkg(monkeypatch)
-    setup = _fake_model_setup(monkeypatch)
-    _fake_config_store(monkeypatch, {})
     cfg = {"custom_providers": [
         {"name": "local", "base_url": "http://127.0.0.1:8080/v1",
          "models": {"qwen3.8-flash-next": {}}}]}
     monkeypatch.setattr(mod, "_read_line", lambda prompt: "1")
-    mod.model_forge_setup_flow(cfg)
-    assert setup.calls[0]["model"] == "qwen3.8-flash-next"
-    assert setup.calls[0]["provider"] == "custom:local"
+    saved = mod.model_forge_setup_flow(cfg)
+    assert saved["default"] == "qwen3.8-flash-next"
+    assert saved["provider"] == "custom:local"
     assert "Saved model qwen3.8-flash-next on custom:local." \
         in capsys.readouterr().out
 
@@ -1164,18 +1163,12 @@ def test_media_provider_vocabulary_matches_activate_hints(monkeypatch):
     monkeypatch.setitem(sys.modules, "mf_unified_vocab", unified)
     spec.loader.exec_module(unified)
 
-    registered_media: dict[str, object] = {}
-
-    class _FakeCtx:
-        def register_image_gen_provider(self, p):
-            registered_media["image"] = p
-
-        def register_video_gen_provider(self, p):
-            registered_media["video"] = p
-
-    unified._register_builtin_media_providers(_FakeCtx())
-    assert registered_media["image"].name == tools._MEDIA_PROVIDER_NAME
-    assert registered_media["video"].name == tools._MEDIA_PROVIDER_NAME
+    from hermes_sdk.testing import FakeServices
+    with FakeServices() as fake:
+        built = [factory(fake.to_services()) for factory in unified.plugin.provider_factories]
+    assert len(built) == 2
+    assert built[0].name == tools._MEDIA_PROVIDER_NAME
+    assert built[1].name == tools._MEDIA_PROVIDER_NAME
     mod, registered = _load_providers_pkg(monkeypatch)
     row = next(p for p in registered if p.name == "model-forge")
     assert row.name == tools._MEDIA_PROVIDER_NAME

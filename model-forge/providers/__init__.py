@@ -40,11 +40,13 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import time
 import urllib.request
+from pathlib import Path
 
-from providers import register_provider
-from providers.base import ProviderProfile
+from hermes_sdk import ModelServices, Plugin
+from hermes_sdk.providers import ProviderProfile
 
 # --- shared state vocabulary -------------------------------------------------
 # The same sentence everywhere a selection is persisted (the activation plan,
@@ -268,14 +270,68 @@ def merge_custom_provider_entry(entry: dict, providers) -> tuple[list, dict]:
     return out, merged
 
 
+def _config_path() -> Path:
+    env_home = os.environ.get("HERMES_HOME", "").strip()
+    root = Path(env_home).expanduser() if env_home else (Path.home() / ".hermes")
+    return root / "config.yaml"
+
+
+def _read_config() -> dict:
+    path = _config_path()
+    if not path.is_file():
+        return {}
+    import yaml
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
+def _write_config(cfg: dict) -> None:
+    import yaml
+    path = _config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".config-", suffix=".yaml.tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _persist_model_selection(
+    model_id: str, provider: str, *, base_url: str = "", api_mode: str = ""
+) -> dict:
+    cfg = _read_config()
+    model_cfg = cfg.get("model")
+    if not isinstance(model_cfg, dict):
+        model_cfg = {}
+    model_cfg["default"] = str(model_id)
+    model_cfg["provider"] = str(provider)
+    if base_url:
+        model_cfg["base_url"] = str(base_url)
+    if api_mode:
+        model_cfg["api_mode"] = str(api_mode)
+    cfg["model"] = model_cfg
+    _write_config(cfg)
+    return dict(model_cfg)
+
+
 def write_custom_provider_entry(entry: dict) -> dict:
     """Register the entry in config.yaml's ``custom_providers`` list and
     save. Raises on config failure — callers report it honestly."""
-    from hermes_cli.config import load_config, save_config
-    cfg = load_config()
+    cfg = _read_config()
     rows, merged = merge_custom_provider_entry(entry, cfg.get("custom_providers"))
     cfg["custom_providers"] = rows
-    save_config(cfg)
+    _write_config(cfg)
     return merged
 
 
@@ -283,8 +339,7 @@ def write_custom_provider_entry(entry: dict) -> dict:
 
 def _load_config():
     try:
-        from hermes_cli.config import load_config_readonly
-        return load_config_readonly() or {}
+        return _read_config() or {}
     except Exception:  # noqa: BLE001 — config read is advisory, fail soft
         return {}
 
@@ -492,9 +547,8 @@ def model_forge_setup_flow(config, current_model: str = "", args=None, *,
     base = str(entry.get("base_url") or entry.get("url") or "").strip()
     saved = None
     try:
-        from hermes_cli.model_setup import persist_model_selection
-        saved = persist_model_selection(served_id, slug, base_url=base,
-                                        api_mode=API_MODE)
+        saved = _persist_model_selection(served_id, slug, base_url=base,
+                                         api_mode=API_MODE)
     except Exception as exc:  # noqa: BLE001 — reported honestly below
         print(f"Could not write the model config ({type(exc).__name__}: "
               f"{exc}). No change.")
@@ -623,43 +677,59 @@ class _EngineCatalogProfile(ProviderProfile):
         return None
 
 
-register_provider(ModelForgeCatalogProfile(
-    name="model-forge",
-    display_name="Model Forge (local)",
-    description=("Model Forge — curated chat/vision models served by local "
-                 "inference engines"),
-    env_vars=("MODEL_FORGE_API_KEY", "MODEL_FORGE_BASE_URL"),
-    base_url="",
-    supports_health_check=False,
-    fallback_models=CURATED_IDS,
-    model_capabilities=dict(MODEL_CAPABILITIES),
-    model_setup_flow=model_forge_setup_flow,
-))
+plugin = Plugin()
 
-register_provider(_EngineCatalogProfile(
-    name="strata",
-    display_name="Strata (local)",
-    description="Strata — local MoE inference engine (OpenAI + Anthropic compatible)",
-    supports_model_listing=False,
-    supports_health_check=False,
-    env_vars=("STRATA_API_KEY", "STRATA_BASE_URL"),
-    engine_env_var="STRATA_BASE_URL",
-    fallback_models=("qwen3.8-flash-next", "deepseek-v4.1-flash"),
-    model_aliases={"flash-next": "qwen3.8-flash-next"},
-    model_capabilities=dict(MODEL_CAPABILITIES),
-    model_setup_flow=_bind_setup_flow("strata"),
-))
 
-register_provider(_EngineCatalogProfile(
-    name="maya",
-    display_name="Project Maya (local)",
-    description="Project Maya — GLM-5.3 / DeepSeek-V4.1 / MiniMax-M3.1 MoE engines on your own GPUs",
-    supports_model_listing=False,
-    supports_health_check=False,
-    env_vars=("MAYA_API_KEY", "MAYA_BASE_URL"),
-    engine_env_var="MAYA_BASE_URL",
-    fallback_models=("glm-5.3-flash", "deepseek-v4.1-flash-1017", "minimax-m3.1-flash"),
-    model_aliases={"glm-flash": "glm-5.3-flash"},
-    model_capabilities=dict(MODEL_CAPABILITIES),
-    model_setup_flow=_bind_setup_flow("maya"),
-))
+def _build_model_forge_profile(services: ModelServices) -> ProviderProfile:
+    del services
+    return ModelForgeCatalogProfile(
+        name="model-forge",
+        display_name="Model Forge (local)",
+        description=("Model Forge — curated chat/vision models served by local "
+                     "inference engines"),
+        env_vars=("MODEL_FORGE_API_KEY", "MODEL_FORGE_BASE_URL"),
+        base_url="",
+        supports_health_check=False,
+        fallback_models=CURATED_IDS,
+        model_capabilities=dict(MODEL_CAPABILITIES),
+        model_setup_flow=model_forge_setup_flow,
+    )
+
+
+def _build_strata_profile(services: ModelServices) -> ProviderProfile:
+    del services
+    return _EngineCatalogProfile(
+        name="strata",
+        display_name="Strata (local)",
+        description="Strata — local MoE inference engine (OpenAI + Anthropic compatible)",
+        supports_model_listing=False,
+        supports_health_check=False,
+        env_vars=("STRATA_API_KEY", "STRATA_BASE_URL"),
+        engine_env_var="STRATA_BASE_URL",
+        fallback_models=("qwen3.8-flash-next", "deepseek-v4.1-flash"),
+        model_aliases={"flash-next": "qwen3.8-flash-next"},
+        model_capabilities=dict(MODEL_CAPABILITIES),
+        model_setup_flow=_bind_setup_flow("strata"),
+    )
+
+
+def _build_maya_profile(services: ModelServices) -> ProviderProfile:
+    del services
+    return _EngineCatalogProfile(
+        name="maya",
+        display_name="Project Maya (local)",
+        description="Project Maya — GLM-5.3 / DeepSeek-V4.1 / MiniMax-M3.1 MoE engines on your own GPUs",
+        supports_model_listing=False,
+        supports_health_check=False,
+        env_vars=("MAYA_API_KEY", "MAYA_BASE_URL"),
+        engine_env_var="MAYA_BASE_URL",
+        fallback_models=("glm-5.3-flash", "deepseek-v4.1-flash-1017", "minimax-m3.1-flash"),
+        model_aliases={"glm-flash": "glm-5.3-flash"},
+        model_capabilities=dict(MODEL_CAPABILITIES),
+        model_setup_flow=_bind_setup_flow("maya"),
+    )
+
+
+plugin.model_provider(_build_model_forge_profile)
+plugin.model_provider(_build_strata_profile)
+plugin.model_provider(_build_maya_profile)

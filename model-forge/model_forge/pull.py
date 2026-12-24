@@ -41,8 +41,8 @@ def is_hf_repo_id(model_id: str) -> bool:
 
 
 def _jobs_dir() -> Path:
-    from plugins.plugin_storage import plugin_data_dir
-    d = plugin_data_dir("model-forge") / "jobs"
+    from .sdk_runtime import get_data_dir
+    d = get_data_dir("model-forge") / "jobs"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -50,16 +50,12 @@ def _jobs_dir() -> Path:
 def allowed_download_roots(extra_roots=None) -> list[Path]:
     """Where a model-requested download may land: the plugin's downloads dir
     plus any roots the USER lists in plugin settings (`download_roots`)."""
-    from plugins.plugin_storage import plugin_data_dir
-    roots = [plugin_data_dir("model-forge") / _DOWNLOAD_SUBDIR]
+    from .sdk_runtime import get_data_dir, get_setting
+    roots = [get_data_dir("model-forge") / _DOWNLOAD_SUBDIR]
     roots += [Path(str(r)) for r in (extra_roots or []) if str(r).strip()]
     try:
-        from hermes_cli.config import load_config_readonly
-        cfg = load_config_readonly() or {}
-        entries = (cfg.get("plugins") or {}).get("entries") or {}
-        settings = (entries.get("model-forge") or {}).get("settings") or {}
-        roots += [Path(str(r)) for r in (settings.get("download_roots") or [])
-                  if str(r).strip()]
+        configured = get_setting("download_roots", []) or []
+        roots += [Path(str(r)) for r in configured if str(r).strip()]
     except Exception:
         pass
     return roots
@@ -300,8 +296,8 @@ RECORD_USER_CONFIRMED = "user_confirmed"
 
 
 def _records_path() -> Path:
-    from plugins.plugin_storage import plugin_data_dir
-    return plugin_data_dir("model-forge") / _RECORDS_FILE
+    from .sdk_runtime import get_data_dir
+    return get_data_dir("model-forge") / _RECORDS_FILE
 
 
 def _read_records() -> dict:

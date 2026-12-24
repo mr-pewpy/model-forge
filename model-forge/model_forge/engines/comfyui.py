@@ -160,15 +160,14 @@ def _url_is_safe(url: str) -> bool:
     """True when a model-supplied ``http(s)`` image ref may be fetched.
 
     The runtime policy's verdict wins (its config can allow private URLs on
-    purpose); when the runtime module is absent the local floor decides."""
+    purpose); when the runtime services are unbound the local floor decides."""
     try:
-        from tools.url_safety import is_safe_url
-    except Exception:  # noqa: BLE001 — runtime-less deployment: local floor
-        return _fallback_url_is_safe(url)
-    try:
-        return bool(is_safe_url(url))
+        from ..sdk_runtime import check_url_safe, get_services
+        if get_services() is not None:
+            return bool(check_url_safe(url))
     except Exception:  # noqa: BLE001 — the policy raised: fail closed
         return False
+    return _fallback_url_is_safe(url)
 
 
 # ---------------------------------------------------------------------------

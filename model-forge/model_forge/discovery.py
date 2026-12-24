@@ -153,8 +153,8 @@ def _cache_file(cache_dir: Path, key: str) -> Path:
 
 
 def _cache_dir() -> Path:
-    from plugins.plugin_storage import plugin_data_dir
-    return plugin_data_dir("model-forge") / "cache"
+    from .sdk_runtime import get_data_dir
+    return get_data_dir("model-forge") / "cache"
 
 
 def _cache_read(cache_dir: Path | None, key: str, ttl: float,

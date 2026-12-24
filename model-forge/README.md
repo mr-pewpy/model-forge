@@ -4,6 +4,8 @@
 
 **Multi-engine local & LAN AI control plane for Hermes — discover your GPUs, pick models across 11 modalities, manage VRAM residency with zero OOMs, and wire everything natively into Hermes.**
 
+> **v3.0.0 (`requires_hermes: ">=1.1.0"`)**: Fully migrated to the public `hermes_sdk` (`0.1.0-beta`) plugin & model-provider API (`Plugin`, `@plugin.setup`, `@plugin.tool`, `@plugin.command`, `@plugin.on`, `plugin.provider`, `plugin.model_provider`) with zero legacy internal Hermes imports and full `plugins.isolation: host` support.
+
 ## What It Does
 
 Model Forge turns local and LAN GPUs into a unified, first-class Hermes experience across **11 modalities**: chat, vision, OCR, image generation, image editing, video, 3D meshes, music, sound effects, TTS, and embeddings. It inspects local and remote multi-GPU hardware, scores model fit against real VRAM/RAM budgets (including 1M-context chat models), manages swap-to-fit GPU residency, and wires running engines into Hermes native tools (`chat`, `vision`, `image_generate`, `video_generate`, TTS).
