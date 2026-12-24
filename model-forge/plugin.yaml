@@ -1,5 +1,5 @@
 name: model-forge
-version: 3.0.0
+version: 3.0.1
 requires_hermes: ">=1.1.0"
 description: >-
   Run local & LAN AI across 11 modalities (chat, vision, OCR, image, video, 3D,
@@ -22,10 +22,12 @@ description: >-
   settings via plugins.manage settings and saves/removes HF_TOKEN via Hermes'
   model.save_key / model.disconnect; writes Hermes config (model.*,
   custom_providers, auxiliary.vision, image_gen, video_gen), registers targets,
-  deletes storage, runs pinned checksum-verified vendor installers, and
-  launches loopback-only (127.0.0.1) local engines (ollama, vllm — minimal env,
-  PID-verified provenance-tracked stop) only after human approval. Optional HF
-  / ModelScope tokens are sent only to their own hosts. No telemetry.
+  deletes storage, runs pinned checksum-verified vendor installers locally or
+  over SSH on a user-configured target with ssh_host (separate per-target/host
+  approval rule, minimal sanitized env), and launches loopback-only
+  (127.0.0.1) local engines (ollama, vllm — minimal env, PID-verified
+  provenance-tracked stop) only after human approval. Optional HF / ModelScope
+  tokens are sent only to their own hosts. No telemetry.
 author: anai (Pewpy)
 license: MIT
 config_schema:

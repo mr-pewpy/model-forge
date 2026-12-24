@@ -6,7 +6,7 @@ import hashlib
 import time
 from pathlib import Path
 
-__version__ = "3.0.0"
+__version__ = "3.0.1"
 
 _PKG_DIR = Path(__file__).resolve().parent
 

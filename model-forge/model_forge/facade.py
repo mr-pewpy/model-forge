@@ -535,6 +535,28 @@ def _read_proc_meminfo() -> tuple[float | None, float | None]:
     return to_gb(total_kb), to_gb(avail_kb)
 
 
+def _minimal_gpu_probe_env() -> dict[str, str]:
+    """Minimal sanitized environment for ``nvidia-smi`` / ``rocm-smi`` probes.
+
+    Strips unrelated app secrets/env vars while preserving basic locale/path
+    and GPU visibility vars when set.
+    """
+    env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME") or os.path.expanduser("~"),
+        "LANG": os.environ.get("LANG", "C"),
+        "TMPDIR": os.environ.get("TMPDIR") or "/tmp",
+    }
+    for key in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    for key, val in os.environ.items():
+        if key.startswith("LC_") and val:
+            env[key] = val
+    return env
+
+
 def probe_local_hardware(config: FacadeConfig | None = None) -> dict:
     """Probe local GPUs via bounded ``nvidia-smi`` + host RAM via ``/proc/meminfo``.
 
@@ -553,6 +575,7 @@ def probe_local_hardware(config: FacadeConfig | None = None) -> dict:
             text=True,
             timeout=3.0,
             check=False,
+            env=_minimal_gpu_probe_env(),
         )
         if proc.returncode == 0 and proc.stdout:
             for raw_line in proc.stdout.splitlines():
@@ -1111,7 +1134,7 @@ class FacadeService:
         try:
             from . import __version__ as pkg_version
         except Exception:
-            pkg_version = "3.0.0"
+            pkg_version = "3.0.1"
 
         _, available_wfs, unavailable_wfs = self._resolve_available_gen_models()
         llm_meta = self._probe_llm_model_meta()
@@ -1134,7 +1157,7 @@ class FacadeService:
 
         facade_info = {
             "identity": "model-forge-facade",
-            "version": str(pkg_version or "3.0.0"),
+            "version": str(pkg_version or "3.0.1"),
             "chat_engine": self.config.chat_engine or _CHAT_ENGINE,
             "chat_model": self.config.llm_canonical_id or CHAT_MODEL_ID,
             "chat_context_length": chat_ctx if chat_ctx > 0 else None,

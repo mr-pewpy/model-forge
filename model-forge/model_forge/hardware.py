@@ -110,19 +110,27 @@ def _pci_device_name(vendor_id: str, device_id: str,
 
 
 def _minimal_env() -> dict:
-    """The smallest environment a vendor probe child needs: PATH, HOME, LANG
-    and TMPDIR only. Nothing else from the parent is forwarded — no provider
-    keys or tokens reach nvidia-smi / rocm-smi (the same confinement
-    policy the installer and engine-server children get). hardware.py cannot
-    import tools.py (tools imports hardware, so that would cycle), so this
-    is the local copy — the same import-direction reason broker.py documents
-    for its own copy."""
-    return {
+    """The smallest environment a vendor probe child needs: PATH, HOME, LANG,
+    LC_*, TMPDIR, and GPU visibility vars only. Nothing else from the parent
+    is forwarded — no provider keys or tokens reach nvidia-smi / rocm-smi (the
+    same confinement policy the installer and engine-server children get).
+    hardware.py cannot import tools.py (tools imports hardware, so that would
+    cycle), so this is the local copy — the same import-direction reason
+    broker.py documents for its own copy."""
+    env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": os.environ.get("HOME") or os.path.expanduser("~"),
         "LANG": os.environ.get("LANG", "C"),
         "TMPDIR": os.environ.get("TMPDIR") or "/tmp",
     }
+    for key in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    for key, val in os.environ.items():
+        if key.startswith("LC_") and val:
+            env[key] = val
+    return env
 
 
 def _probe_nvidia() -> tuple[dict, ...]:

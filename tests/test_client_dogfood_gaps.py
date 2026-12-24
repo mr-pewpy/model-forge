@@ -292,7 +292,7 @@ def test_p1_3_remote_engine_install_handoff_and_ssh_execution(tmp_path, monkeypa
     )
     assert gate is not None
     assert gate["action"] == "approve"
-    assert gate["rule_key"] == "model-forge:engine_install"
+    assert gate["rule_key"] == "model-forge:engine_install_ssh:ssh-box:ops@ssh-box.example.com"
     assert "ssh -o BatchMode=yes" in gate["message"]
     assert "ops@ssh-box.example.com" in gate["message"]
 

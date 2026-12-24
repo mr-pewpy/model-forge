@@ -860,6 +860,12 @@ def policy_hook(tool_name: str, args: dict | None = None, task_id: str = "",
                     f"  changes: {json.dumps({k: v for k, v in args.items() if k not in ('action', 'id')})}"),
                 "rule_key": "model-forge:target_edit",
             }
+        ssh_host = str(args.get("ssh_host") or "").strip()
+        ssh_line = (
+            f"\n  ssh_host: {ssh_host} "
+            "(enables approval-gated remote SSH engine installs)"
+            if ssh_host else ""
+        )
         return {
             "action": "approve",
             "message": (
@@ -868,7 +874,8 @@ def policy_hook(tool_name: str, args: dict | None = None, task_id: str = "",
                 "may then be sent to this address:\n"
                 f"  id: {args.get('id')}\n"
                 f"  label: {args.get('label') or args.get('id')}\n"
-                f"  base_url: {args.get('base_url')}"),
+                f"  base_url: {args.get('base_url')}"
+                f"{ssh_line}"),
             "rule_key": "model-forge:target_add",
         }
     if tool_name == "model_forge_activate" and args.get("apply") is True:
@@ -960,7 +967,7 @@ def policy_hook(tool_name: str, args: dict | None = None, task_id: str = "",
                         "Approve to run it — denying or letting this prompt "
                         "time out runs nothing."
                     ),
-                    "rule_key": "model-forge:engine_install",
+                    "rule_key": _remote_install_rule_key(target.id, target.ssh_host),
                 }
             # The SAME construction the stager runs — the approved text and the
             # executed command are one string (see _installer_command).
@@ -3029,8 +3036,53 @@ def _remote_engine_handoff(key: str, spec: dict, target: ComputeTarget) -> dict:
     }
 
 
+def _sanitize_rule_token(value: str) -> str:
+    """Sanitize a target ID or SSH host for use inside an approval rule key."""
+    cleaned = re.sub(r"[^a-zA-Z0-9._@+-]+", "_", str(value or "").strip())
+    cleaned = cleaned.strip("_")
+    return cleaned or "unknown"
+
+
+def _remote_install_rule_key(target_id: str, ssh_host: str) -> str:
+    """Distinct approval rule key for remote SSH engine installs.
+
+    Includes both target ID and SSH host so approving local installs never
+    auto-approves remote SSH installs, and approving one remote target/host
+    never auto-approves another.
+    """
+    return (
+        "model-forge:engine_install_ssh:"
+        f"{_sanitize_rule_token(target_id)}:"
+        f"{_sanitize_rule_token(ssh_host)}"
+    )
+
+
+def _minimal_ssh_env() -> dict:
+    """Minimal sanitized environment for approved ``ssh`` subprocesses.
+
+    Preserves only safe basics (PATH, HOME, USER, LOGNAME, LANG, LC_*, TERM,
+    TMPDIR) plus SSH agent sockets (SSH_AUTH_SOCK, SSH_AGENT_PID) so unrelated
+    provider keys or tokens never reach ``ssh``.
+    """
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME") or os.path.expanduser("~"),
+        "LANG": os.environ.get("LANG", "C"),
+        "TMPDIR": os.environ.get("TMPDIR") or "/tmp",
+    }
+    for key in ("USER", "LOGNAME", "TERM", "SSH_AUTH_SOCK", "SSH_AGENT_PID"):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    for key, val in os.environ.items():
+        if key.startswith("LC_") and val:
+            env[key] = val
+    return env
+
+
 def _run_remote_ssh(argv: list[str], timeout_s: float) -> dict:
-    """Execute an approved SSH command with ``shell=False`` and a hard timeout.
+    """Execute an approved SSH command with ``shell=False``, a minimal
+    sanitized environment, and a hard timeout.
     Seam: unit tests replace this so no real SSH connection is attempted."""
     proc = subprocess.Popen(
         argv,
@@ -3038,6 +3090,7 @@ def _run_remote_ssh(argv: list[str], timeout_s: float) -> dict:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,
+        env=_minimal_ssh_env(),
     )
     try:
         out, _ = proc.communicate(timeout=timeout_s)

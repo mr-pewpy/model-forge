@@ -419,7 +419,15 @@ alternative, and what would unblock each item — is in
   `releases/latest`), and Project Maya (cloned, checked out at a pinned
   commit, HEAD re-verified, then `./setup.sh`). A checksum or checkout
   mismatch runs nothing. The installer child gets a minimal environment
-  (PATH, HOME, LANG, TMPDIR only — no provider keys or tokens).
+  (PATH, HOME, LANG, TMPDIR only — no provider keys or tokens). When a
+  compute target is configured with an `ssh_host`, an approved
+  `model_forge_install` (`action=engine_install`, `execute=true`) can also
+  run that pinned, checksum-verified installer over `ssh` (`BatchMode=yes`,
+  `shell=False`) on that user-configured target; remote SSH installs use a
+  separate per-target, per-host approval rule key
+  (`model-forge:engine_install_ssh:<target>:<ssh_host>`) and pass a minimal
+  sanitized environment (preserving `SSH_AUTH_SOCK`/`SSH_AGENT_PID` and
+  basic locale/path vars while stripping unrelated secrets).
   llama.cpp is never installed — it defers to Hermes core's managed llama.cpp
   runtime (the built-in Local Models catalog and downloads). Residency
   claims, releases and swaps may start and stop `llama-server` and vLLM
